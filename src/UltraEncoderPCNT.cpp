@@ -41,6 +41,7 @@ UltraEncoderPCNT::UltraEncoderPCNT(int pinA,
   _wpNeg(-UEPCNT_DEFAULT_WATCHPOINT_TICKS),
   _positionSteps(0),
   _tickRemainder(0),
+  _lastPcntCount(0),
   _corrOffsetSteps(0),
   _useCorrectedAsDefault(true),
 #if UEPCNT_ENABLE_SPEED
@@ -123,6 +124,7 @@ bool UltraEncoderPCNT::begin(uint8_t accelPercent,
     // Startwerte
     _positionSteps = 0;
     _tickRemainder = 0;
+    _lastPcntCount = 0;
     _corrOffsetSteps = 0;
 
 #if UEPCNT_ENABLE_SPEED
@@ -449,8 +451,13 @@ void IRAM_ATTR UltraEncoderPCNT::isrZ(void *arg) {
 }
 
 // ------------------------------------------------------------
-// serviceLoopOnce(): Count abholen und auf 0 setzen
+// serviceLoopOnce(): Count nur lesen (Delta zum letzten Stand)
 // ------------------------------------------------------------
+// Getrenntes Lesen + Loeschen des Hardwarezaehlers kann Impulse verlieren,
+// die zwischen get_count und clear_count eintreffen. Deshalb bleibt der
+// Zaehler durchlaufen; dticks ist die Differenz zum letzten Sample.
+// Ueberlaufkompensation: accum_count (High/Low-Limit) plus 32-Bit-Wrap
+// der akkumulierten Differenz.
 
 void UltraEncoderPCNT::serviceLoopOnce() {
     if (!_pcntUnit) return;
@@ -462,17 +469,18 @@ void UltraEncoderPCNT::serviceLoopOnce() {
 
     if (dMicros == 0) return;
 
-    // Aktuellen Count lesen
+    // Aktuellen Count lesen (Zaehler laeuft weiter)
     int cnt32 = 0;
     esp_err_t err = pcnt_unit_get_count(_pcntUnit, &cnt32);
     if (err != ESP_OK) {
         return;
     }
 
-    int32_t dticks = (int32_t)cnt32;
-
-    // Count zuruecksetzen
-    pcnt_unit_clear_count(_pcntUnit);
+    // Differenz inkl. 32-Bit-Ueberlauf des akkumulierten Standes
+    const uint32_t nowU = (uint32_t)cnt32;
+    const uint32_t lastU = (uint32_t)_lastPcntCount;
+    const int32_t dticks = (int32_t)(nowU - lastU);
+    _lastPcntCount = (int32_t)cnt32;
 
     // A/B verarbeiten
     handleDticks(dticks, dMicros);
@@ -645,6 +653,8 @@ bool UltraEncoderPCNT::initPcnt(uint32_t glitchNs) {
     pcnt_unit_config_t unit_config = {};
     unit_config.high_limit = 32767;
     unit_config.low_limit  = -32768;
+    // Ueberlaufkompensation: bei High/Low-Limit akkumuliert der Treiber den Stand,
+    // damit get_count auch ohne Clear im Betrieb fortlaufend bleibt.
     unit_config.flags.accum_count = true;
 
     esp_err_t err = pcnt_new_unit(&unit_config, &_pcntUnit);

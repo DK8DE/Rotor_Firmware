@@ -2,11 +2,13 @@
 #include "HalBoard.h"
 
 #include <TWK_KBE58_SSI.h>
+#include <HH12.h>
 
 // Sicherheitskritisch: Turn muss möglichst sofort in NVS, sonst zeigt ein
 // Neustart im Überdrehbereich (z.B. 382°) nur den Rohwinkel (22°).
 // Kurze Entprellung nur gegen Wrap-Flattern an der 0/360-Grenze.
 static const uint32_t kSsiTurnPersistDebounceMs = 50;
+static const uint32_t kHh12ValidTimeoutMs = 200;
 
 static int32_t clampI32(int32_t v, int32_t lo, int32_t hi) {
   if (v < lo) return lo;
@@ -49,6 +51,9 @@ bool EncoderAxis::begin(const EncoderAxisConfig& cfg) {
   if (_cfg.encType == ENCTYPE_INCLINOMETER) {
     return beginInclino();
   }
+  if (_cfg.encType == ENCTYPE_HH12) {
+    return beginHh12();
+  }
   return beginPcnt();
 }
 
@@ -72,6 +77,142 @@ bool EncoderAxis::isInclinoValid() const {
     return false;
   }
   return _cfg.inclinoBoard->isInclinoValid();
+}
+
+bool EncoderAxis::isHh12Valid() const {
+  if (_cfg.encType != ENCTYPE_HH12 || !_hh12) return false;
+  portENTER_CRITICAL(const_cast<portMUX_TYPE*>(&_hh12Mux));
+  const uint32_t lastOk = _hh12LastOkMs;
+  portEXIT_CRITICAL(const_cast<portMUX_TYPE*>(&_hh12Mux));
+  if (lastOk == 0) return false;
+  return ((uint32_t)(millis() - lastOk) < kHh12ValidTimeoutMs);
+}
+
+void EncoderAxis::hh12TaskTrampoline_(void* arg) {
+  static_cast<EncoderAxis*>(arg)->hh12TaskLoop_();
+}
+
+void EncoderAxis::hh12TaskLoop_() {
+  const uint32_t intervalMs =
+      (_cfg.hh12IntervalMs > 0) ? _cfg.hh12IntervalMs : 10u;
+  while (!_hh12StopReq) {
+    const uint32_t t0 = millis();
+    if (_hh12) {
+      uint16_t raw = 0;
+      uint8_t st = 0;
+      const bool ok = _hh12->readRaw(raw, st);
+      portENTER_CRITICAL(&_hh12Mux);
+      if (ok && HH12::statusOk(st)) {
+        _hh12Raw = raw;
+        _hh12Status = st;
+        _hh12LastOkMs = millis();
+      } else {
+        _hh12ErrCount++;
+        if (ok) {
+          _hh12Status = st;
+        }
+      }
+      portEXIT_CRITICAL(&_hh12Mux);
+    }
+    const uint32_t elapsed = (uint32_t)(millis() - t0);
+    const uint32_t wait = (elapsed < intervalMs) ? (intervalMs - elapsed) : 1u;
+    vTaskDelay(pdMS_TO_TICKS(wait));
+  }
+  _hh12Task = nullptr;
+  vTaskDelete(nullptr);
+}
+
+bool EncoderAxis::beginHh12() {
+  if (_cfg.hh12ClkPin < 0 || _cfg.hh12DataPin < 0 || _cfg.hh12CsPin < 0) {
+    return false;
+  }
+
+  // Synthetische Counts: 1 Count = 0,01° (= 1 Deg01), wie Typ 4.
+  if (_cfg.countsPerRevActual <= 0) {
+    _cfg.countsPerRevActual = 36000;
+  }
+  if (_cfg.axisMaxDeg01 <= 0) {
+    _cfg.axisMaxDeg01 = 9000;
+  }
+  if (_cfg.hh12ZeroRaw >= HH12::CPR) {
+    _cfg.hh12ZeroRaw = (uint16_t)(_cfg.hh12ZeroRaw % HH12::CPR);
+  }
+
+  _hh12 = new HH12();
+  if (!_hh12) return false;
+  _hh12->initialize(_cfg.hh12ClkPin, _cfg.hh12CsPin, _cfg.hh12DataPin,
+                    _cfg.hh12HalfPeriodUs);
+
+  _hh12Raw = 0;
+  _hh12Status = 0;
+  _hh12LastOkMs = 0;
+  _hh12ErrCount = 0;
+  _hh12StopReq = false;
+
+  // Core 0: Bitbang blockiert ~4 ms / Lesezyklus — nicht Core 1 (Motion/Safety).
+  const BaseType_t created = xTaskCreatePinnedToCore(
+      hh12TaskTrampoline_, "hh12", 3072, this, 1, &_hh12Task, 0);
+  if (created != pdPASS) {
+    delete _hh12;
+    _hh12 = nullptr;
+    _hh12Task = nullptr;
+    return false;
+  }
+  return true;
+}
+
+// Elevation-Normalisierung fuer HH12:
+// - 0…180°: Normalbetrieb
+// - 180…270°: Ueberfahrt ueber Soft-Max — positiv lassen (LIM180 → 180, sonst
+//   amax-Clamp). Frueher >180° → negativ: Firmware sah ~0° statt ~180° und
+//   fuhr bei SETPOSDG Richtung 0 vorwaerts statt rueckwaerts.
+// - 270…360°: Wrap knapp unter Null → negativ (z. B. 359,7° → −0,3°)
+static void normalizeHh12ElevationDeg01_(int32_t& deg01) {
+  while (deg01 > 27000) deg01 -= 36000;
+  while (deg01 < -9000) deg01 += 36000;
+}
+
+bool EncoderAxis::hh12Deg01FromRaw_(uint16_t raw, int32_t& outDeg01) const {
+  const uint16_t cpr = HH12::CPR;
+  const uint16_t zero = (_cfg.hh12ZeroRaw < cpr) ? _cfg.hh12ZeroRaw : 0;
+  uint16_t delta;
+  if (_invertDirection) {
+    delta = (uint16_t)((zero + cpr - (raw % cpr)) % cpr);
+  } else {
+    delta = (uint16_t)(((raw % cpr) + cpr - zero) % cpr);
+  }
+  // deg01 = delta * 36000 / 4096
+  int32_t deg01 = (int32_t)(((int64_t)delta * 36000LL) / (int64_t)cpr);
+  normalizeHh12ElevationDeg01_(deg01);
+
+  // SETINCMOUNT: 0/90/180/270 nach Soft-Zero/Invert
+  const uint16_t mount = _cfg.hh12MountDeg;
+  if (mount == 90 || mount == 180 || mount == 270) {
+    deg01 += (int32_t)mount * 100;
+    normalizeHh12ElevationDeg01_(deg01);
+  }
+
+  // SETINCCAL Feinoffset
+  deg01 += _cfg.hh12CalDeg01;
+  normalizeHh12ElevationDeg01_(deg01);
+
+  outDeg01 = deg01;
+  return true;
+}
+
+static int32_t applyHh12Lim180_(int32_t deg01) {
+  // Wie Typ-4-Doku: >180…≤270 → 180, >270…<360 bzw. negativer Wrap → 0
+  // Eingang nach Sign-Fold typisch −18000..18000.
+  if (deg01 < 0) {
+    // negativ = knapp unter Null / Wrap → 0
+    return 0;
+  }
+  if (deg01 > 18000) {
+    // >180° (falls ungefoldet): 180…270 → 180, darüber → 0
+    if (deg01 <= 27000) return 18000;
+    return 0;
+  }
+  return deg01;
 }
 
 bool EncoderAxis::beginPcnt() {
@@ -149,6 +290,23 @@ bool EncoderAxis::beginSsi() {
 }
 
 void EncoderAxis::stop() {
+  if (_hh12Task) {
+    _hh12StopReq = true;
+    // Warte bis Task sich selbst löscht (max ~500 ms)
+    for (int i = 0; i < 50 && _hh12Task; i++) {
+      vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (_hh12Task) {
+      vTaskDelete(_hh12Task);
+      _hh12Task = nullptr;
+    }
+  }
+  if (_hh12) {
+    delete _hh12;
+    _hh12 = nullptr;
+  }
+  _hh12LastOkMs = 0;
+
   if (_ssi) {
 #if defined(ESP32)
     _ssi->stopBackgroundRead();
@@ -264,7 +422,8 @@ int32_t EncoderAxis::getCountsPerRevEffective() const {
   if (_cfg.countsPerRevActual <= 0) return 0;
 
   if (_cfg.encType == ENCTYPE_ABSOLUTE_SSI ||
-      _cfg.encType == ENCTYPE_INCLINOMETER) {
+      _cfg.encType == ENCTYPE_INCLINOMETER ||
+      _cfg.encType == ENCTYPE_HH12) {
     return _cfg.countsPerRevActual;
   }
 
@@ -302,7 +461,7 @@ void EncoderAxis::setInvertDirection(bool invert) {
 }
 
 long EncoderAxis::getCountsRaw() const {
-  if (_cfg.encType == ENCTYPE_INCLINOMETER) {
+  if (_cfg.encType == ENCTYPE_INCLINOMETER || _cfg.encType == ENCTYPE_HH12) {
     int32_t deg01 = 0;
     if (!getPositionDeg01(deg01)) return 0;
     return (long)deg01;
@@ -314,7 +473,7 @@ long EncoderAxis::getCountsRaw() const {
 }
 
 long EncoderAxis::getCountsCorrected() const {
-  if (_cfg.encType == ENCTYPE_INCLINOMETER) {
+  if (_cfg.encType == ENCTYPE_INCLINOMETER || _cfg.encType == ENCTYPE_HH12) {
     return getCountsRaw();
   }
   if (_ssi) return (long)_ssiPosition;
@@ -324,7 +483,7 @@ long EncoderAxis::getCountsCorrected() const {
 }
 
 long EncoderAxis::getCountsDefault() const {
-  if (_cfg.encType == ENCTYPE_INCLINOMETER) {
+  if (_cfg.encType == ENCTYPE_INCLINOMETER || _cfg.encType == ENCTYPE_HH12) {
     return getCountsRaw();
   }
   if (_ssi) return (long)_ssiPosition;
@@ -345,6 +504,7 @@ long EncoderAxis::getCountsExtended() const {
 void EncoderAxis::setCountsZero() {
   if (_ssi) return;
   if (_cfg.encType == ENCTYPE_INCLINOMETER) return;
+  if (_cfg.encType == ENCTYPE_HH12) return;
   if (!_enc) return;
   _enc->setPositionSteps(0);
   _enc->resetZHistory();
@@ -353,6 +513,15 @@ void EncoderAxis::setCountsZero() {
 bool EncoderAxis::setEncZero() {
   // Typ 4: Kalibrierung am Inklinometer-Geraet, kein Soft/HW-Zero hier.
   if (_cfg.encType == ENCTYPE_INCLINOMETER) return false;
+  // Typ 5: Soft-Zero = aktuelle Rohposition als 0°
+  if (_cfg.encType == ENCTYPE_HH12) {
+    if (!isHh12Valid()) return false;
+    uint16_t raw = 0;
+    uint8_t st = 0;
+    if (!getHh12Raw(raw, st)) return false;
+    setHh12ZeroRaw(raw);
+    return true;
+  }
   if (_cfg.encType != ENCTYPE_ABSOLUTE_SSI || !_ssi || _cfg.ssiZeroPin < 0) {
     return false;
   }
@@ -366,6 +535,48 @@ bool EncoderAxis::setEncZero() {
 #else
   return false;
 #endif
+}
+
+void EncoderAxis::setHh12ZeroRaw(uint16_t zeroRaw) {
+  _cfg.hh12ZeroRaw = (uint16_t)(zeroRaw % HH12::CPR);
+}
+
+void EncoderAxis::setHh12MountDeg(uint16_t mountDeg) {
+  if (mountDeg != 0 && mountDeg != 90 && mountDeg != 180 && mountDeg != 270) {
+    mountDeg = 0;
+  }
+  _cfg.hh12MountDeg = mountDeg;
+}
+
+void EncoderAxis::setHh12CalDeg01(int32_t calDeg01) {
+  if (calDeg01 < -18000) calDeg01 = -18000;
+  if (calDeg01 > 18000) calDeg01 = 18000;
+  _cfg.hh12CalDeg01 = calDeg01;
+}
+
+void EncoderAxis::setHh12Lim180(bool en) {
+  _cfg.hh12Lim180 = en;
+}
+
+bool EncoderAxis::getHh12Raw(uint16_t& raw12, uint8_t& status) const {
+  if (_cfg.encType != ENCTYPE_HH12 || !_hh12) {
+    raw12 = 0;
+    status = 0;
+    return false;
+  }
+  portENTER_CRITICAL(const_cast<portMUX_TYPE*>(&_hh12Mux));
+  raw12 = _hh12Raw;
+  status = _hh12Status;
+  const uint32_t lastOk = _hh12LastOkMs;
+  portEXIT_CRITICAL(const_cast<portMUX_TYPE*>(&_hh12Mux));
+  return lastOk != 0;
+}
+
+uint32_t EncoderAxis::getHh12ErrCount() const {
+  portENTER_CRITICAL(const_cast<portMUX_TYPE*>(&_hh12Mux));
+  const uint32_t n = _hh12ErrCount;
+  portEXIT_CRITICAL(const_cast<portMUX_TYPE*>(&_hh12Mux));
+  return n;
 }
 
 void EncoderAxis::setSsiTurn(uint8_t turn) {
@@ -394,7 +605,7 @@ void EncoderAxis::clearSsiTurnDirty() {
 }
 
 void EncoderAxis::setCounts(long newCounts) {
-  if (_cfg.encType == ENCTYPE_INCLINOMETER) {
+  if (_cfg.encType == ENCTYPE_INCLINOMETER || _cfg.encType == ENCTYPE_HH12) {
     (void)newCounts;
     return;
   }
@@ -419,6 +630,21 @@ bool EncoderAxis::getPositionDeg01(int32_t& outDeg01, bool clampToAxis) const {
     if (!_cfg.inclinoBoard) return false;
     int32_t deg01 = 0;
     if (!_cfg.inclinoBoard->getInclinoDeg01(deg01)) return false;
+    const int32_t amax = (_cfg.axisMaxDeg01 > 0) ? _cfg.axisMaxDeg01 : 9000;
+    outDeg01 = clampToAxis ? clampI32(deg01, 0, amax) : deg01;
+    return true;
+  }
+
+  if (_cfg.encType == ENCTYPE_HH12) {
+    if (!isHh12Valid()) return false;
+    uint16_t raw = 0;
+    uint8_t st = 0;
+    if (!getHh12Raw(raw, st)) return false;
+    int32_t deg01 = 0;
+    if (!hh12Deg01FromRaw_(raw, deg01)) return false;
+    if (_cfg.hh12Lim180) {
+      deg01 = applyHh12Lim180_(deg01);
+    }
     const int32_t amax = (_cfg.axisMaxDeg01 > 0) ? _cfg.axisMaxDeg01 : 9000;
     outDeg01 = clampToAxis ? clampI32(deg01, 0, amax) : deg01;
     return true;
@@ -468,7 +694,7 @@ bool EncoderAxis::getPositionDeg01(int32_t& outDeg01, bool clampToAxis) const {
 }
 
 bool EncoderAxis::deg01ToCounts(int32_t deg01, int32_t& outCounts) const {
-  if (_cfg.encType == ENCTYPE_INCLINOMETER) {
+  if (_cfg.encType == ENCTYPE_INCLINOMETER || _cfg.encType == ENCTYPE_HH12) {
     const int32_t amax = (_cfg.axisMaxDeg01 > 0) ? _cfg.axisMaxDeg01 : 9000;
     outCounts = clampI32(deg01, 0, amax);
     return true;

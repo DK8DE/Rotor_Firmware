@@ -45,9 +45,9 @@ extern "C" {
 // Ticks: Watchpoints erzeugen bei schneller Bewegung fruehere Flush-Events (mehr Interrupts, aber noch C3-tauglich).
 #define UEPCNT_DEFAULT_WATCHPOINT_TICKS 300
 
-// ms: Task wird spaetestens alle 1 ms geweckt, um PCNT-Zaehler noch etwas
-// frueher in die Positionsregelung zu uebernehmen (auch bei Stillstand/low-speed).
-// Das ist bewusst nur eine kleine Verschaerfung, damit die CPU-Last moderat bleibt.
+// ms: Task wird spaetestens alle 1 ms geweckt. Der Hardwarezaehler wird nur
+// gelesen (kein Clear im Betrieb); Watch-Points wecken zusaetzlich bei schneller
+// Fahrt. 1 ms reicht, damit auch ohne Clear kein 16-Bit-Ueberlauf unbemerkt bleibt.
 #define UEPCNT_TASK_TIMEOUT_MS          1
 
 // Encoder-Modus (logische Aufloesung)
@@ -223,6 +223,7 @@ private:
     // Zustaende
     int64_t  _positionSteps;       // RAW-Position (nur A/B)
     int32_t  _tickRemainder;       // Tick-Rest fuer stepDelta
+    int32_t  _lastPcntCount;       // letzter PCNT-Stand (nur lesen, nie im Betrieb loeschen)
 
     // Korrektur (RAW + Offset)
     int64_t  _corrOffsetSteps;     // wird ueber Z nachgefuehrt

@@ -214,6 +214,8 @@ input[type=file]{
         <div class="kv"><div class="k" data-i18n="k_tempA">Außentemperatur (°C)</div><div class="v mono" id="vTempA">—</div></div>
         <div class="kv"><div class="k" data-i18n="k_tempM">Motortemperatur (°C)</div><div class="v mono" id="vTempM">—</div></div>
         <div class="kv"><div class="k" data-i18n="k_fw">Firmware</div><div class="v mono" id="vFw">—</div></div>
+        <div class="kv"><div class="k" data-i18n="k_hw">Hardware</div><div class="v mono" id="vHw">—</div></div>
+        <div class="kv"><div class="k" data-i18n="k_is">Strom</div><div class="v mono" id="vIs">—</div></div>
         <div class="kv"><div class="k" data-i18n="k_homed">Gehomt</div><div class="v mono" id="vHomed">—</div></div>
         <div class="kv"><div class="k" data-i18n="k_pwm">SETPWM (%)</div><div class="v mono" id="vPwm">—</div></div>
         <div class="kv" id="kvWindKmh" hidden><div class="k" data-i18n="k_wind">Wind (km/h)</div><div class="v mono" id="vWindKmh">—</div></div>
@@ -365,6 +367,7 @@ de:{
   brand_sub:'Konfiguration FW: —',
   badge_loading:'laden…',badge_ok:'OK',badge_offline:'offline',
   tab_status:'Status',tab_move:'Bewegen',tab_setup:'Setup',tab_user:'Benutzer',tab_wifi:'WLAN',tab_update:'Update',tab_reset:'Reset',
+  k_hw:'Hardware',k_is:'Strom',
   h_rotor:'Rotordaten',h_move:'Bewegen',h_setup:'Inbetriebnahme',
   warn_move_speed:'Geschwindigkeit niedrig einstellen — Web-JOG fährt ohne Rampen (sofort Start/Stopp).',
   p_move:'Taste halten = fahren. Achsgrenzen (Amin/Amax) bleiben aktiv. Deadman/Positions-Timeout sind während SoftAP-JOG aus.',
@@ -410,6 +413,7 @@ en:{
   brand_sub:'Configuration FW: —',
   badge_loading:'loading…',badge_ok:'OK',badge_offline:'offline',
   tab_status:'Status',tab_move:'Move',tab_setup:'Setup',tab_user:'User',tab_wifi:'Wi‑Fi',tab_update:'Update',tab_reset:'Reset',
+  k_hw:'Hardware',k_is:'Current',
   h_rotor:'Rotator data',h_move:'Move',h_setup:'Commissioning',
   warn_move_speed:'Set a low speed — Web JOG has no ramps (immediate start/stop).',
   p_move:'Hold button to drive. Axis limits (Amin/Amax) stay active. Deadman/position timeout are off during SoftAP JOG.',
@@ -639,6 +643,8 @@ function pollLive(){
     setTxt('vTempA',fmt(j.tempA,1));
     setTxt('vTempM',fmt(j.tempM,1));
     setTxt('vFw',j.fw||'-');
+    setTxt('vHw',(Number(j.hwVar)===2)?'DRV8701E':'BTN8982');
+    setTxt('vIs',(j.is!=null)?(String(j.is)+' '+(j.isUnit||'')):'-');
     setTxt('vHomed',(j.homed!=null)?String(j.homed):'-');
     setTxt('vPwm',fmt(j.pwm,1));
     if(j.fw){liveFw=String(j.fw);var bs=$('brandSub');if(bs)bs.textContent=brandSubText();}
@@ -755,7 +761,8 @@ function renderSetup(){
       '<option value="1"'+(e===1?' selected':'')+'>1 Motorachse</option>'+
       '<option value="2"'+(e===2?' selected':'')+'>2 Ring/Abtrieb</option>'+
       '<option value="3"'+(e===3?' selected':'')+'>3 SSI absolut</option>'+
-      '<option value="4"'+(e===4?' selected':'')+'>4 Inklinometer</option></select></div>'+
+      '<option value="4"'+(e===4?' selected':'')+'>4 Inklinometer</option>'+
+      '<option value="5"'+(e===5?' selected':'')+'>5 HH12</option></select></div>'+
       '<p class="hint">'+t('reboot_hint')+'</p>'+
       '<div class="actions"><button class="btn" id="btnSaveEnc">'+t('btn_save')+'</button></div>';
   } else if(setupStep===2){
@@ -763,8 +770,8 @@ function renderSetup(){
       field('fAmin','SETBEGINDG',fmt(s.amin,2))+
       field('fAmax','SETMAXDG',fmt(s.amax,2))+
       field('fMinPwm','SETMINPWM %',fmt(s.minPwm,1))+
-      field('fIwarn','SETIWARN mV',s.iwarn)+
-      field('fImax','SETIMAX mV',s.imax)+
+      field('fIwarn','SETIWARN '+(s.isUnit||'mV'),s.iwarn)+
+      field('fImax','SETIMAX '+(s.isUnit||'mV'),s.imax)+
       field('fHomePwm','SETHOMEPWM %',fmt(s.homePwm,1))+
       field('fSeekPwm','SETHOMESEEKPPWM %',fmt(s.homeSeekPwm,1))+
       field('fRamp','SETRAMP °',fmt(s.ramp,1))+
@@ -774,7 +781,7 @@ function renderSetup(){
   } else if(setupStep===3){
     html+='<div class="field"><label>SETENDSTC</label><select id="fEnd">'+
       '<option value="0"'+(endstc()===0?' selected':'')+'>0 keine</option>'+
-      (e!==4?'<option value="1"'+(endstc()===1?' selected':'')+'>1 ein Kontakt</option>':'')+
+      (e!==4&&e!==5?'<option value="1"'+(endstc()===1?' selected':'')+'>1 ein Kontakt</option>':'')+
       '<option value="2"'+(endstc()===2?' selected':'')+'>2 zwei Kontakte</option></select></div>'+
       '<div class="actions"><button class="btn" id="btnSaveEnd">'+t('btn_save')+'</button></div>';
   } else if(setupStep===4){
@@ -800,6 +807,13 @@ function renderSetup(){
       html+='<p class="hint">SSI: kein CPR. Null im nächsten Schritt mit SETENCZERO.</p>'+
         field('fDgcal','SETDGCAL °',fmt(s.dgcal,2))+
         '<div class="actions"><button class="btn" id="btnSaveDgcal">'+t('btn_save')+'</button></div>';
+    } else if(e===5){
+      html+=field('fIncCal','SETINCCAL °',s.incCal||'0')+
+        field('fIncMount','SETINCMOUNT 0/90/180/270',s.incMount||'0')+
+        field('fIncLim','SETINCLIM180 0/1',s.incLim180||'0')+
+        field('fIncInvO','SETINCINVROT 0/1',s.incInvRot||'0')+
+        '<p class="hint">HH12: Soft-Zero im nächsten Schritt (SETENCZERO). Mount/Cal/Inv lokal im Rotor-FRAM.</p>'+
+        '<div class="actions"><button class="btn" id="btnSaveIncHh12">'+t('btn_save')+'</button></div>';
     } else {
       html+=field('fIncCal','SETINCCAL',s.incCal||'')+
         field('fIncSwap','SETINCSWAPXY 0/1',s.incSwapXY||'0')+
@@ -819,8 +833,8 @@ function renderSetup(){
         '<div class="actions"><button class="btn" id="btnSetRef">SETREF:1</button>'+
         '<button class="btn sec" id="btnAckErr">SETREF:0 (ACK ERR)</button></div>'+
         '<p class="hint">REF='+(s.ref?1:0)+' HOMING='+(s.homing?1:0)+'</p>';
-    } else if(e===3){
-      html+='<p class="hint">Rotor auf 0° stellen, dann SETENCZERO.</p>'+
+    } else if(e===3||e===5){
+      html+='<p class="hint">'+(e===5?'HH12: ':'')+'Rotor auf 0° stellen, dann SETENCZERO.</p>'+
         '<div class="actions"><button class="btn" id="btnEncZero">SETENCZERO</button></div>'+
         '<p class="hint">pos '+fmt(s.pos,2)+' ref '+(s.ref?1:0)+'</p>';
     } else {
@@ -918,6 +932,19 @@ function bindSetupButtons(){
       ['SETINCFILT',$('fIncFilt').value],['SETINCINVREF',$('fIncInvR').value],
       ['SETINCINVSEN',$('fIncInvS').value],['SETINCINVROT',$('fIncInvO').value],
       ['SETINCWLAN',$('fIncWlan').value]
+    ];
+    var p=Promise.resolve();
+    ops.forEach(function(c){if(c[1]!=='')p=p.then(function(){return applyCmd(c[0],c[1]);});});
+    p.then(function(){toast('OK',true);return loadSetupState().then(renderSetup);})
+     .catch(function(err){setSetupErr(String(err.message||err));});
+  };
+  var si5=$('btnSaveIncHh12');
+  if(si5)si5.onclick=function(){
+    var ops=[
+      ['SETINCCAL',$('fIncCal').value],
+      ['SETINCMOUNT',$('fIncMount').value],
+      ['SETINCLIM180',$('fIncLim').value],
+      ['SETINCINVROT',$('fIncInvO').value]
     ];
     var p=Promise.resolve();
     ops.forEach(function(c){if(c[1]!=='')p=p.then(function(){return applyCmd(c[0],c[1]);});});

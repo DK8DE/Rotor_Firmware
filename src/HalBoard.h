@@ -23,8 +23,16 @@ static const int PIN_RS485_RX    = 18;  // Serial1 RX
 static const int PIN_RS485_TX    = 17;  // Serial1 TX
 // Master-RS485: THVD1406DR schaltet TX/RX automatisch (kein DE/RE-GPIO).
 
-static const int PIN_IS1_ADC     = 15;  // BTN8982 IS1, analog 0..3.3V
-static const int PIN_IS2_ADC     = 16;  // BTN8982 IS2, analog 0..3.3V
+static const int PIN_IS1_ADC     = 15;  // BTN: IS1 / DRV: SO (analog)
+static const int PIN_IS2_ADC     = 16;  // BTN: IS2 / DRV: SNSOUT (digital mit Pull-up)
+static const int PIN_DRV_SNSOUT  = PIN_IS2_ADC;
+static const int PIN_DRV_NFAULT  = 3;   // DRV8701E nFAULT, LOW = Fehler (Open Drain)
+
+// Platinen-Variante (Boot-Erkennung ueber IS2/SNSOUT vor motor.begin)
+enum HwVariant : uint8_t {
+  HW_BTN8982 = 1,  // BTN8982 Dual-Halfbridge, IS1+IS2 analog
+  HW_DRV8701 = 2,  // DRV8701E PH/EN, Strom nur SO (IS1), SNSOUT an IS2
+};
 
 // ------------------------------------------------------------
 // I2C-Bus (spaeter fuer Erweiterungsbausteine)
@@ -51,6 +59,15 @@ static const int PIN_SRV_RIGHT   = 48;  // Service-Taster rechts, aktiv LOW
 class HalBoard {
 public:
   void begin();
+
+  // HW-Variante: vor motor.begin() aufrufen (GPIO21 noch Pulldown/disabled).
+  // BTN: IS2 ~0 V; DRV: SNSOUT mit Pull-up ~3,3 V.
+  HwVariant detectHwVariant();
+  HwVariant getHwVariant() const { return _hwVariant; }
+  // DRV: nFAULT LOW = true (Fehler aktiv)
+  bool readDrvFault() const;
+  // DRV: SNSOUT LOW = true (interne Strombegrenzung aktiv)
+  bool readDrvCurrentLimit() const;
 
   // Pin-Profil nach NVS-Laden (EncoderType):
   // Typ 1/2 = OE/Endschalter/Wind; Typ 3 = SSI (Pin 4 HIGH), kein Bus auf 8/9;
@@ -211,4 +228,6 @@ private:
   uint8_t  _endstopCount = 2;
   bool     _endstopSwap = false; // true: physische L/R-Pins vertauschen
   bool     _endstopActiveHigh = false; // Default aktiv LOW; true: gedrueckt = HIGH
+
+  HwVariant _hwVariant = HW_BTN8982;
 };

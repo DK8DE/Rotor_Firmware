@@ -66,13 +66,17 @@ static bool isRotorReferencedLocal(const Rs485DispatcherConfig& cfg, HomingContr
   if (ect == (uint8_t)ENCTYPE_INCLINOMETER) {
     return cfg.encoderAxis && cfg.encoderAxis->isInclinoValid();
   }
+  if (ect == (uint8_t)ENCTYPE_HH12) {
+    return cfg.encoderAxis && cfg.encoderAxis->isHh12Valid();
+  }
   return homing && homing->isReferenced();
 }
 
 static bool isAbsoluteEncType(const Rs485DispatcherConfig& cfg) {
   const uint8_t ect = safeU8(cfg.encTypeU8, 1);
   return ect == (uint8_t)ENCTYPE_ABSOLUTE_SSI ||
-         ect == (uint8_t)ENCTYPE_INCLINOMETER;
+         ect == (uint8_t)ENCTYPE_INCLINOMETER ||
+         ect == (uint8_t)ENCTYPE_HH12;
 }
 
 static bool isSsiEncType(const Rs485DispatcherConfig& cfg) {
@@ -81,6 +85,23 @@ static bool isSsiEncType(const Rs485DispatcherConfig& cfg) {
 
 static bool isInclinoEncType(const Rs485DispatcherConfig& cfg) {
   return safeU8(cfg.encTypeU8, 1) == (uint8_t)ENCTYPE_INCLINOMETER;
+}
+
+static bool isHh12EncType(const Rs485DispatcherConfig& cfg) {
+  return safeU8(cfg.encTypeU8, 1) == (uint8_t)ENCTYPE_HH12;
+}
+
+// SSI und Typ-4-Inklinometer belegen den Wind-Bus; Typ 5 (HH12) nicht.
+static bool isWindExcludedEncType(const Rs485DispatcherConfig& cfg) {
+  return isSsiEncType(cfg) || isInclinoEncType(cfg);
+}
+
+static void persistHh12Zero(Rs485DispatcherConfig& cfg) {
+  if (!cfg.encoderAxis) return;
+  const uint16_t z = cfg.encoderAxis->getHh12ZeroRaw();
+  if (cfg.hh12ZeroRaw) *cfg.hh12ZeroRaw = z;
+  if (cfg.hh12ZeroValid) *cfg.hh12ZeroValid = true;
+  if (cfg.store) (void)cfg.store->saveConfig();
 }
 
 static int32_t encTypeAxisMaxLimitDeg01(const Rs485DispatcherConfig& cfg) {
@@ -945,16 +966,127 @@ void Rs485Dispatcher::handleCommand(const Rs485Frame& f, uint32_t nowMs) {
   cmd.toUpperCase();
 
   // ------------------------------------------------------------------------
-  // SETINC* / GETINC* — Proxy zum Inklinometer (nur Encoder-Typ 4)
+  // SETINC* / GETINC* — Typ 4: Proxy Serial2; Typ 5: lokal HH12; sonst ENCTYPE
   // ------------------------------------------------------------------------
   if (cmd.startsWith("GETINC") || cmd.startsWith("SETINC")) {
     const bool isSet = cmd.startsWith("SETINC");
-    const String suffix = cmd.substring(isSet ? 6 : 6); // SETINC / GETINC beide Länge 6
+    const String suffix = cmd.substring(6); // SETINC / GETINC beide Länge 6
     const IncCmdEntry* ent = findIncCmd(suffix.c_str());
     if (!ent) {
       if (shouldReply) sendNak(f.master, cmd, "NOSUP");
       return;
     }
+
+    // ---- Typ 5 HH12: lokale Lage-Befehle (INVROT/MOUNT/CAL/LIM180/DG) ----
+    if (isHh12EncType(_cfg)) {
+      auto saveHh12Runtime = [&]() {
+        if (_cfg.store) (void)_cfg.store->saveConfig();
+      };
+
+      // Nur diese Suffixe sind für HH12 sinnvoll
+      const bool hh12Ok =
+          (suffix == "INVROT" || suffix == "MOUNT" || suffix == "CAL" ||
+           suffix == "LIM180" || suffix == "DG");
+      if (!hh12Ok) {
+        if (shouldReply) sendNak(f.master, cmd, "NOSUP");
+        return;
+      }
+      if (!_cfg.encoderAxis) {
+        if (shouldReply) sendNak(f.master, cmd, "NOHW");
+        return;
+      }
+
+      if (suffix == "DG") {
+        if (isSet) {
+          if (shouldReply) sendNak(f.master, cmd, "NOSUP");
+          return;
+        }
+        int32_t deg01 = 0;
+        if (!_cfg.encoderAxis->getPositionDeg01(deg01, false)) {
+          if (shouldReply) sendNak(f.master, cmd, "NOABS");
+          return;
+        }
+        if (shouldReply) sendAck(f.master, cmd, formatDeg01ToString(deg01));
+        return;
+      }
+
+      if (suffix == "INVROT") {
+        if (isSet) {
+          const bool v = parseBoolParam(f.params);
+          if (_cfg.encInvert) *_cfg.encInvert = v;
+          _cfg.encoderAxis->setInvertDirection(v);
+          saveHh12Runtime();
+          if (shouldReply) sendAck(f.master, cmd, "1");
+          serialEventState("SETINCINVROT_HH12");
+        } else {
+          const bool v = _cfg.encoderAxis->getInvertDirection();
+          if (shouldReply) sendAck(f.master, cmd, v ? "1" : "0");
+        }
+        return;
+      }
+
+      if (suffix == "MOUNT") {
+        if (isSet) {
+          const uint32_t v = parseU32Param(f.params);
+          if (v != 0 && v != 90 && v != 180 && v != 270) {
+            if (shouldReply) sendNak(f.master, cmd, "BADVAL");
+            return;
+          }
+          _cfg.encoderAxis->setHh12MountDeg((uint16_t)v);
+          if (_cfg.hh12MountDeg) *_cfg.hh12MountDeg = (uint16_t)v;
+          saveHh12Runtime();
+          if (shouldReply) sendAck(f.master, cmd, "1");
+          serialEventState("SETINCMOUNT_HH12");
+        } else {
+          if (shouldReply) {
+            sendAck(f.master, cmd, String((unsigned)_cfg.encoderAxis->getHh12MountDeg()));
+          }
+        }
+        return;
+      }
+
+      if (suffix == "CAL") {
+        if (isSet) {
+          const int32_t deg01 = parseDeg01FromParam(f.params);
+          if (deg01 < -18000 || deg01 > 18000) {
+            if (shouldReply) sendNak(f.master, cmd, "BADVAL");
+            return;
+          }
+          _cfg.encoderAxis->setHh12CalDeg01(deg01);
+          if (_cfg.hh12CalDeg01) *_cfg.hh12CalDeg01 = deg01;
+          saveHh12Runtime();
+          if (shouldReply) sendAck(f.master, cmd, "1");
+          serialEventState("SETINCCAL_HH12");
+        } else {
+          if (shouldReply) {
+            sendAck(f.master, cmd,
+                    formatDeg01ToString(_cfg.encoderAxis->getHh12CalDeg01()));
+          }
+        }
+        return;
+      }
+
+      if (suffix == "LIM180") {
+        if (isSet) {
+          const bool v = parseBoolParam(f.params);
+          _cfg.encoderAxis->setHh12Lim180(v);
+          if (_cfg.hh12Lim180) *_cfg.hh12Lim180 = v;
+          saveHh12Runtime();
+          if (shouldReply) sendAck(f.master, cmd, "1");
+          serialEventState("SETINCLIM180_HH12");
+        } else {
+          if (shouldReply) {
+            sendAck(f.master, cmd, _cfg.encoderAxis->getHh12Lim180() ? "1" : "0");
+          }
+        }
+        return;
+      }
+
+      if (shouldReply) sendNak(f.master, cmd, "NOSUP");
+      return;
+    }
+
+    // ---- Typ 4: Proxy zum Inklinometer ----
     if (!isInclinoEncType(_cfg)) {
       if (shouldReply) sendNak(f.master, cmd, "ENCTYPE");
       return;
@@ -992,7 +1124,7 @@ void Rs485Dispatcher::handleCommand(const Rs485Frame& f, uint32_t nowMs) {
       return;
     }
 
-    // GET
+    // GET Typ 4
     if (!ent->getOk) {
       if (shouldReply) sendNak(f.master, cmd, "NOSUP");
       return;
@@ -1407,27 +1539,59 @@ void Rs485Dispatcher::handleCommand(const Rs485Frame& f, uint32_t nowMs) {
       return;
     }
 
-    // Richtung aus der zuletzt von Safety freigegebenen PWM ableiten
-    int8_t dir = _safety->getLastOutputDutySign();
-    if (dir == 0) dir = _safety->getLastOutputDutySignNonZero();
-
-    // ADC lesen (mV)
-    const uint32_t adc1 = _board->readIs1mV();
-    const uint32_t adc2 = _board->readIs2mV();
-
-    // Offset (mV) aus SafetyConfig holen und abziehen
     const SafetyConfig sc = _safety->getConfig();
+    const uint32_t adc1 = _board->readIs1mV();
     const uint32_t off1 = sc.isOffset1Mv;
-    const uint32_t off2 = sc.isOffset2Mv;
-
     uint32_t is1 = (adc1 > off1) ? (adc1 - off1) : 0;
-    uint32_t is2 = (adc2 > off2) ? (adc2 - off2) : 0;
 
-    // Kanal waehlen
-    const uint32_t val = (dir < 0) ? is2 : is1;
+    uint32_t val = 0;
+    if (sc.hwVariant == HW_DRV8701) {
+      // SO -> mA: (mV-Offset)*5 bei Shunt 0,01 Ohm / Gain 20
+      val = is1 * 5u;
+    } else {
+      // Richtung aus der zuletzt von Safety freigegebenen PWM ableiten
+      int8_t dir = _safety->getLastOutputDutySign();
+      if (dir == 0) dir = _safety->getLastOutputDutySignNonZero();
 
-    // Antwort: reiner Zahlenwert in mV (Offset bereits abgezogen)
+      const uint32_t adc2 = _board->readIs2mV();
+      const uint32_t off2 = sc.isOffset2Mv;
+      uint32_t is2 = (adc2 > off2) ? (adc2 - off2) : 0;
+      val = (dir < 0) ? is2 : is1; // mV
+    }
+
     if (shouldReply) sendAck(f.master, "GETIS", String(val));
+    return;
+  }
+
+  // ------------------------------------------------------------------------
+  // GETHWVAR — 1=BTN8982, 2=DRV8701E
+  // ------------------------------------------------------------------------
+  if (cmd == "GETHWVAR") {
+    if (!_board) {
+      if (shouldReply) sendNak(f.master, "GETHWVAR", "NOHW");
+      return;
+    }
+    if (shouldReply) sendAck(f.master, "GETHWVAR", String((int)_board->getHwVariant()));
+    return;
+  }
+
+  // ------------------------------------------------------------------------
+  // GETDRVSTAT — nFAULT;SNSOUT als 0/1 (1=aktiv). Nur DRV.
+  // ------------------------------------------------------------------------
+  if (cmd == "GETDRVSTAT") {
+    if (!_board) {
+      if (shouldReply) sendNak(f.master, "GETDRVSTAT", "NOHW");
+      return;
+    }
+    if (_board->getHwVariant() != HW_DRV8701) {
+      if (shouldReply) sendNak(f.master, "GETDRVSTAT", "NOTDRV");
+      return;
+    }
+    const int nFault = _board->readDrvFault() ? 1 : 0;
+    const int snsOut = _board->readDrvCurrentLimit() ? 1 : 0;
+    if (shouldReply) {
+      sendAck(f.master, "GETDRVSTAT", String(nFault) + ";" + String(snsOut));
+    }
     return;
   }
 
@@ -2001,7 +2165,7 @@ void Rs485Dispatcher::handleCommand(const Rs485Frame& f, uint32_t nowMs) {
   //   Preferences Key: "wen" (bool)
   // ------------------------------------------------------------------------
   if (cmd == "GETWINDENABLE") {
-    if (isAbsoluteEncType(_cfg)) {
+    if (isWindExcludedEncType(_cfg)) {
       if (shouldReply) sendAck(f.master, "GETWINDENABLE", "0");
       return;
     }
@@ -2015,7 +2179,7 @@ void Rs485Dispatcher::handleCommand(const Rs485Frame& f, uint32_t nowMs) {
       if (shouldReply) sendNak(f.master, "SETWINDENABLE", "ENCTYPE");
       return;
     }
-    if (isAbsoluteEncType(_cfg)) {
+    if (isWindExcludedEncType(_cfg)) {
       if (shouldReply) sendNak(f.master, "SETWINDENABLE", "NOHW");
       return;
     }
@@ -2843,6 +3007,18 @@ void Rs485Dispatcher::handleCommand(const Rs485Frame& f, uint32_t nowMs) {
       return;
     }
 
+    if (startHoming && isHh12EncType(_cfg)) {
+      // Typ 5: kein Homing — Soft-Zero Absolutlage.
+      if (!isRotorReferencedLocal(_cfg, _homing)) {
+        if (shouldReply) sendNak(f.master, "SETREF", "NOABS");
+        return;
+      }
+      if (_homing) _homing->setReferenced(true);
+      if (shouldReply) sendAck(f.master, "SETREF", "1");
+      serialEventState("SETREF_HH12");
+      return;
+    }
+
     if (startHoming && !isAbsoluteEncType(_cfg)) {
       const uint8_t esc = safeU8(_cfg.endstopCount, 2);
 
@@ -3475,8 +3651,8 @@ void Rs485Dispatcher::handleCommand(const Rs485Frame& f, uint32_t nowMs) {
       if (shouldReply) sendNak(f.master, "SETENDSTC", "BADVAL");
       return;
     }
-    // Typ 4: nur 0 oder 2 Endschalter (kein Ein-Kontakt-Modus)
-    if (isInclinoEncType(_cfg) && nv == 1) {
+    // Typ 4/5: nur 0 oder 2 Endschalter (kein Ein-Kontakt-Modus)
+    if ((isInclinoEncType(_cfg) || isHh12EncType(_cfg)) && nv == 1) {
       if (shouldReply) sendNak(f.master, "SETENDSTC", "BADVAL");
       return;
     }
@@ -3911,16 +4087,17 @@ void Rs485Dispatcher::handleCommand(const Rs485Frame& f, uint32_t nowMs) {
   // - 2 = ENCTYPE_RING_OUTPUT
   // - 3 = ENCTYPE_ABSOLUTE_SSI
   // - 4 = ENCTYPE_INCLINOMETER
+  // - 5 = ENCTYPE_HH12
   if (cmd == "GETENCTYPE") {
     uint8_t v = safeU8(_cfg.encTypeU8, 1);
-    if (v != 1 && v != 2 && v != 3 && v != 4) v = 1;
+    if (v != 1 && v != 2 && v != 3 && v != 4 && v != 5) v = 1;
     if (shouldReply) sendAck(f.master, "GETENCTYPE", String((int)v));
     return;
   }
 
   if (cmd == "SETENCTYPE") {
     const uint8_t nv = parseU8Param(f.params);
-    if (nv != 1 && nv != 2 && nv != 3 && nv != 4) {
+    if (nv != 1 && nv != 2 && nv != 3 && nv != 4 && nv != 5) {
       if (shouldReply) sendNak(f.master, "SETENCTYPE", "BADVAL");
       return;
     }
@@ -4062,7 +4239,7 @@ void Rs485Dispatcher::handleCommand(const Rs485Frame& f, uint32_t nowMs) {
       if (shouldReply) sendNak(f.master, "SETENCCOUNT", "NOHW");
       return;
     }
-    if (isInclinoEncType(_cfg)) {
+    if (isInclinoEncType(_cfg) || isHh12EncType(_cfg)) {
       if (shouldReply) sendNak(f.master, "SETENCCOUNT", "ENCTYPE");
       return;
     }
@@ -4082,6 +4259,7 @@ void Rs485Dispatcher::handleCommand(const Rs485Frame& f, uint32_t nowMs) {
   }
 
   // SETPOSHERE — "Hier ist Winkel X": passende Counts setzen + FRAM
+  // Typ 5: Soft-Zero so setzen, dass aktuelle Rohposition = X°.
   // Braucht gültiges CPR (SETENCCRI/SETENCCAX) und SETMAXDG.
   // Checksumme wie SETPOSDG. Beispiel 0° Master=0 Slave=20: #0:20:SETPOSHERE:0,00:20$
   if (cmd == "SETPOSHERE") {
@@ -4095,6 +4273,43 @@ void Rs485Dispatcher::handleCommand(const Rs485Frame& f, uint32_t nowMs) {
     }
 
     const int32_t wantDeg01 = parseDeg01FromParam(f.params);
+
+    if (isHh12EncType(_cfg)) {
+      if (!_cfg.encoderAxis->isHh12Valid()) {
+        if (shouldReply) sendNak(f.master, "SETPOSHERE", "NOABS");
+        return;
+      }
+      uint16_t raw = 0;
+      uint8_t st = 0;
+      if (!_cfg.encoderAxis->getHh12Raw(raw, st)) {
+        if (shouldReply) sendNak(f.master, "SETPOSHERE", "NOABS");
+        return;
+      }
+      // deltaRaw = wantDeg01 * 4096 / 36000, auf 0..4095
+      int32_t want = wantDeg01;
+      // Normalisiere in -18000..18000 dann auf 0..36000 für Delta
+      while (want < 0) want += 36000;
+      while (want >= 36000) want -= 36000;
+      const uint16_t delta =
+          (uint16_t)(((int64_t)want * 4096LL + 18000LL) / 36000LL) % 4096;
+      const bool inv = _cfg.encoderAxis->getInvertDirection();
+      uint16_t zero;
+      if (inv) {
+        // delta = (zero - raw) mod 4096 → zero = (raw + delta) mod 4096
+        zero = (uint16_t)((raw + delta) % 4096);
+      } else {
+        // delta = (raw - zero) mod 4096 → zero = (raw - delta) mod 4096
+        zero = (uint16_t)((raw + 4096 - delta) % 4096);
+      }
+      _cfg.encoderAxis->setHh12ZeroRaw(zero);
+      persistHh12Zero(_cfg);
+      int32_t deg01 = 0;
+      if (!_cfg.encoderAxis->getPositionDeg01(deg01, false)) deg01 = wantDeg01;
+      if (shouldReply) sendAck(f.master, "SETPOSHERE", formatDeg01ToString(deg01));
+      serialEventState("SETPOSHERE_HH12");
+      return;
+    }
+
     int32_t counts = 0;
     if (!_cfg.encoderAxis->deg01ToCountsExtended(wantDeg01, counts)) {
       if (shouldReply) sendNak(f.master, "SETPOSHERE", "BADCPR");
@@ -4112,7 +4327,7 @@ void Rs485Dispatcher::handleCommand(const Rs485Frame& f, uint32_t nowMs) {
     return;
   }
 
-  // SETENCZERO — Typ 1/2: Soft-Zero (Counts=0); Typ 3: SSI-Hardware-Zero; Typ 4: NAK
+  // SETENCZERO — Typ 1/2 Soft-Zero; Typ 3 SSI-HW-Zero; Typ 4 NAK; Typ 5 Soft-Zero
   if (cmd == "SETENCZERO") {
     if (!_cfg.encoderAxis) {
       if (shouldReply) sendNak(f.master, "SETENCZERO", "NOHW");
@@ -4120,6 +4335,16 @@ void Rs485Dispatcher::handleCommand(const Rs485Frame& f, uint32_t nowMs) {
     }
     if (isInclinoEncType(_cfg)) {
       if (shouldReply) sendNak(f.master, "SETENCZERO", "ENCTYPE");
+      return;
+    }
+    if (isHh12EncType(_cfg)) {
+      if (!_cfg.encoderAxis->setEncZero()) {
+        if (shouldReply) sendNak(f.master, "SETENCZERO", "NOABS");
+        return;
+      }
+      persistHh12Zero(_cfg);
+      if (shouldReply) sendAck(f.master, "SETENCZERO", "1");
+      serialEventState("SETENCZERO_HH12");
       return;
     }
     if (isSsiEncType(_cfg)) {
@@ -4139,6 +4364,27 @@ void Rs485Dispatcher::handleCommand(const Rs485Frame& f, uint32_t nowMs) {
     }
     if (shouldReply) sendAck(f.master, "SETENCZERO", "1");
     serialEventState("SETENCZERO");
+    return;
+  }
+
+  // GETHH12STAT — Diagnose Typ 5: raw;status;valid;errCount;zeroRaw
+  if (cmd == "GETHH12STAT") {
+    if (!isHh12EncType(_cfg) || !_cfg.encoderAxis) {
+      if (shouldReply) sendNak(f.master, "GETHH12STAT", "NOTHH12");
+      return;
+    }
+    uint16_t raw = 0;
+    uint8_t st = 0;
+    (void)_cfg.encoderAxis->getHh12Raw(raw, st);
+    const int valid = _cfg.encoderAxis->isHh12Valid() ? 1 : 0;
+    const uint32_t err = _cfg.encoderAxis->getHh12ErrCount();
+    const uint16_t zero = _cfg.encoderAxis->getHh12ZeroRaw();
+    if (shouldReply) {
+      sendAck(f.master, "GETHH12STAT",
+              String((unsigned)raw) + ";" + String((unsigned)st) + ";" +
+                  String(valid) + ";" + String((unsigned long)err) + ";" +
+                  String((unsigned)zero));
+    }
     return;
   }
 

@@ -76,8 +76,8 @@ int32_t MotionController::readBacklashDeg01_() const {
 
 int32_t MotionController::encoderDeg01PerCount_() const {
   if (!_encoder) return 1;
-  // Typ 4: synthetische Counts = Deg01 → 1 Count = 0,01°
-  if (_encoder->isInclinometer()) return 1;
+  // Typ 4/5: synthetische Counts = Deg01 → 1 Count = 0,01°
+  if (_encoder->isInclinometer() || _encoder->isHh12()) return 1;
   const int32_t cpr = _encoder->getCountsPerRevActual();
   if (cpr <= 0) return 1;
   int32_t d = (int32_t)(36000LL / (int64_t)cpr);
@@ -97,6 +97,12 @@ float MotionController::outputDegPerCount_() const {
 int32_t MotionController::effectiveArriveTolDeg01_() const {
   int32_t tol = (_cfg.arriveTolDeg01) ? (*_cfg.arriveTolDeg01) : 2;
   if (tol < 0) tol = -tol;
+  // Typ 5 HH12: Mindesttoleranz = halber Sensor-Schritt (~0,044° = 5 Deg01)
+  if (_encoder && _encoder->isHh12()) {
+    const int32_t minTol = 5;
+    if (tol < minTol) tol = minTol;
+    return tol;
+  }
   if (!_encoder || _encoder->getEncoderType() != ENCTYPE_ABSOLUTE_SSI) {
     return tol;
   }
@@ -120,6 +126,10 @@ int32_t MotionController::effectiveInPosTolDeg01_() const {
   if (_encoder && _encoder->isInclinometer()) {
     return effectiveArriveTolDeg01_();
   }
+  // Typ 5 HH12: voller Sensor-Schritt (~0,088° = 9 Deg01)
+  if (_encoder && _encoder->isHh12()) {
+    return 9;
+  }
   // Fuer SSI: voller Count (ceil) als Ankunftstoleranz im update()-inPosTol-Check.
   // Motor muss das Ziel UEBERschiessen (auf Overshoot-Seite stoppen) — dadurch kein
   // Kurzschluss bei Zielen zwischen zwei Counts (waere mit halber Count-Toleranz passiert).
@@ -134,6 +144,13 @@ int32_t MotionController::effectiveFineWindowDeg01_() const {
   if (fw < 0) fw = -fw;
   // Typ 4: volle Fine-Window (kein SSI-/4) — frueherer Creep bei Sensorlag (~80ms).
   if (_encoder && _encoder->isInclinometer()) return fw;
+  // Typ 5 HH12 und SSI: /4, Floor ein Sensor-Schritt
+  if (_encoder && _encoder->isHh12()) {
+    if (fw <= 0) return fw;
+    fw /= 4;
+    if (fw < 9) fw = 9;
+    return fw;
+  }
   if (!isAbsoluteSsiMotion_() || fw <= 0) return fw;
   fw /= 4;
   const int32_t perCount = encoderDeg01PerCount_();
@@ -148,6 +165,12 @@ uint32_t MotionController::effectiveArriveHoldMs_() const {
     if (ms < 250u) ms = 250u;
     return ms;
   }
+  // Typ 5 HH12: wie SSI (/4), Sensor ~10 ms
+  if (_encoder && _encoder->isHh12()) {
+    ms /= 4;
+    if (ms < 25u) ms = 25u;
+    return ms;
+  }
   if (!isAbsoluteSsiMotion_()) return ms;
   ms /= 4;
   if (ms < 25u) ms = 25u;
@@ -158,12 +181,23 @@ long MotionController::moveDetectCounts_() const {
   if (_encoder && _encoder->getEncoderType() == ENCTYPE_ABSOLUTE_SSI) {
     return 1;
   }
+  // Typ 5: synthetische Counts = Deg01; 1 HH12-LSB ≈ 8..9 Deg01.
+  // Schwelle > 1 LSB, sonst resettet Sensor-Flattern am Count-Rand _noMoveSinceMs
+  // dauernd → Ankunft nie fertig → Positionsfahrt bleibt _posActive (Bus „tot“,
+  // bis Service-Taster resetControllerState() aufruft).
+  if (_encoder && _encoder->isHh12()) {
+    return 18;
+  }
   return 3;
 }
 
 long MotionController::kickDetectCounts_() const {
   if (_encoder && _encoder->getEncoderType() == ENCTYPE_ABSOLUTE_SSI) {
     return 2;
+  }
+  // Typ 5: 2 HH12-Schritte
+  if (_encoder && _encoder->isHh12()) {
+    return 18;
   }
   return 20;
 }
@@ -986,6 +1020,8 @@ bool MotionController::commandJog(uint8_t dir, uint32_t nowMs) {
     referenced = _encoder->isSsiValid();
   } else if (_encoder->isInclinometer()) {
     referenced = _encoder->isInclinoValid();
+  } else if (_encoder->isHh12()) {
+    referenced = _encoder->isHh12Valid();
   }
   // Ohne Endschalter: JOG auch unreferenziert (CPR-Einmessfahrt).
   // Service-JOG / Setup: explizit ohne Ref/Encoder-Gueltigkeit.
@@ -1445,6 +1481,8 @@ bool MotionController::commandSetPosDeg01(int32_t tgtDeg01, uint32_t nowMs) {
     referenced = _encoder->isSsiValid();
   } else if (_encoder->isInclinometer()) {
     referenced = _encoder->isInclinoValid();
+  } else if (_encoder->isHh12()) {
+    referenced = _encoder->isHh12Valid();
   }
   if (!referenced) return false;
 
@@ -1636,7 +1674,12 @@ bool MotionController::commandSetPosDeg01(int32_t tgtDeg01, uint32_t nowMs) {
     const bool quietMotor = (fabsf(_lastAppliedDuty) <= 1.0f);
     const bool noBrakePhase = !_brakeActive && !_brakeRequest && !_brakeHoldActive;
     if (noBrakePhase && quietMotor && stableNoMove && absErrOut <= tol01) {
-      _posStartMs = nowMs;
+      // Haengende Positionsfahrt beenden — sonst bleibt _posActive und blockiert
+      // spaetere Bus-Fahrten, bis ein Service-Taster resetControllerState() macht.
+      if (_posActive) {
+        resetControllerState(nowMs);
+        _lastAppliedDuty = 0.0f;
+      }
       return true;
     }
   }
@@ -1647,6 +1690,20 @@ bool MotionController::commandSetPosDeg01(int32_t tgtDeg01, uint32_t nowMs) {
   // direkter Vergleich tgtDeg01 == _targetDeg01 waere falsch (Backlash / Umrechnung).
   const int32_t currentTargetOutDeg01 = encoderDeg01ToOutputDeg01_(_targetDeg01);
   if (_posActive && tgtDeg01 == currentTargetOutDeg01 && !_brakeActive && !_brakeRequest) {
+    // Display/Bridge sendet oft zyklisch dasselbe SETPOSDG. Timeout darf dabei
+    // NICHT endlos verlaengert werden, wenn PWM schon ~0 ist — sonst haengt die
+    // Fahrt ewig (Symptom: Bus tot, Service-Taster „heilt“ per Reset).
+    const bool quietMotor = (fabsf(_lastAppliedDuty) <= 1.0f);
+    if (quietMotor) {
+      const int32_t inTol = effectiveInPosTolDeg01_();
+      const bool inBand = (errOutDeg01 <= 0 && errOutDeg01 >= -inTol);
+      if (inBand || (nowMs - _noMoveSinceMs) >= effectiveArriveHoldMs_()) {
+        resetControllerState(nowMs);
+        _lastAppliedDuty = 0.0f;
+      }
+      // Quiet: kein _posStartMs-Refresh → POS_TIMEOUT kann greifen.
+      return true;
+    }
     _posStartMs = nowMs;
     return true;
   }
@@ -2329,11 +2386,25 @@ const float errDeg = (float)errDeg01 / 100.0f;
     _inTolSinceMs = 0;
   } else {
     // Normale Zielerkennung im PWM-Profil-Modus:
-    // Wir nutzen KEINE Speed-Toleranz mehr, sondern reine Stillstands-Erkennung
-    // ueber Encoder-Counts (noMoveSinceMs).
-    const bool noMoveStable = (nowMs - _noMoveSinceMs) >= arriveHoldMs;
+    // Stillstand ueber Encoder-Counts (noMoveSinceMs) ODER — wenn PWM schon ~0
+    // und wir im Ankunftsband sind — ueber quietInTol-Hold.
+    // Letzteres braucht HH12/SSI: Einzelschritt-Flattern am Count-Rand darf die
+    // Ankunft nicht ewig verhindern (sonst bleibt _posActive und Bus-Fahrten
+    // wirken tot, bis ein Service-Taster den State resetten).
+    if (inPosTol) {
+      if (_inTolSinceMs == 0) _inTolSinceMs = nowMs;
+    } else {
+      _inTolSinceMs = 0;
+    }
+    _inTol = inPosTol;
 
-    if (inPosTol && noMoveStable) {
+    const bool noMoveStable = (nowMs - _noMoveSinceMs) >= arriveHoldMs;
+    const bool quietMotor = (fabsf(_lastAppliedDuty) <= 1.0f);
+    const bool quietInTolStable =
+        inPosTol && quietMotor && _inTolSinceMs != 0 &&
+        (nowMs - _inTolSinceMs) >= arriveHoldMs;
+
+    if ((inPosTol && noMoveStable) || quietInTolStable) {
       // Ziel erreicht und stabiler Stillstand.
       // Wenn waehrend der Fahrt schon ein neues Ziel vorgemerkt wurde (pending),
       // starten wir danach automatisch die naechste Positionsfahrt.
@@ -2359,12 +2430,6 @@ const float errDeg = (float)errDeg01 / 100.0f;
       resetControllerState(nowMs);
       _lastAppliedDuty = 0.0f;
       return 0.0f;
-    }
-
-    // Debug/Status: inTol anzeigen, sobald Pos-Tol stimmt
-    _inTol = inPosTol;
-    if (!inPosTol) {
-      _inTolSinceMs = 0;
     }
   }
 

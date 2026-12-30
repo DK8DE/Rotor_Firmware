@@ -1,6 +1,6 @@
 # Rotor_Firmware
 
-**Version: 1.10.12**
+**Version: 1.12.1**
 
 Firmware fÃƒÂ¼r einen motorisierten Antennenrotor auf Basis des ESP32-S3 (PlatformIO/Arduino).
 
@@ -15,6 +15,7 @@ Die Firmware lÃƒÂ¤uft auf der Steuerhardware und bietet unter anderem:
   - Typ 2: Ring-/Abtriebs-Encoder (PCNT, optional Z-Index)
   - Typ 3: TWK KBE58 SSI-Absolutencoder (kein Homing ÃƒÂ¼ber Endschalter)
   - Typ 4: Inklinometer IIS2ICLX am Wind-RS485 (Elevation, kein Homing, kein Wind)
+  - Typ 5: HH12/AS5045 magnetischer Absolutgeber (CLK 10, DATA 11, CS 5; Soft-Zero; Elevation)
 - **Arbeitsbereich bis 720Ã‚Â°** bei Typ 3 (Turn-ZÃƒÂ¤hler 0/1, NVS-gesichert)
 - **Feinjustage-Offset** `SETDGCAL` / `GETDGCAL` (Ã¢Ë†â€™360Ã¢â‚¬Â¦+360Ã‚Â°) fÃƒÂ¼r GETPOSDG/SETPOSDG
 - **Automatisches Homing** (Typ 1/2) mit Endschaltern und Backlash-Kompensation
@@ -204,17 +205,18 @@ Winkelangaben typisch als Grad mit Komma (`12,50` = 12,50Ã‚Â°). Intern: Deg
 
 | Kommando | Beschreibung |
 |----------|--------------|
-| `GETENCTYPE` / `SETENCTYPE` | 1=Motorachse, 2=Ring/Abtrieb, 3=SSI, 4=Inklinometer (Neustart) |
-| `GETENCINV` / `SETENCINV` | Encoder-Richtung invertieren (`0`/`1`). Nur Typ 1/2/3; Typ 4 â†’ `NAK â€¦:ENCTYPE` (dort `SETINCINVROT` etc.). Sofort wirksam (Positionssprung moeglich). FRAM-persistent |
+| `GETENCTYPE` / `SETENCTYPE` | 1=Motorachse, 2=Ring/Abtrieb, 3=SSI, 4=Inklinometer, 5=HH12 (Neustart) |
+| `GETENCINV` / `SETENCINV` | Encoder-Richtung invertieren (`0`/`1`). Typ 1/2/3/5; Typ 4 → NAK ENCTYPE (dort SETINCINVROT). Sofort wirksam. FRAM-persistent |
+| `GETHH12STAT` | Typ 5 Diagnose: `raw;status;valid;errCount;zeroRaw` |
 | `GETMOTINV` / `SETMOTINV` | Motor-PWM-Polaritaet invertieren (`0`/`1`, alle Encoder-Typen). Nur H-Bruecke; Encoder unveraendert. FRAM-persistent |
 | `GETENDSWAP` / `SETENDSWAP` | Endschalter L/R logisch tauschen (`0`/`1`). FRAM-persistent |
 | `GETENDINV` / `SETENDINV` | Endschalter-Pegel: `0` = aktiv LOW (Default, gedrueckt=LOW), `1` = aktiv HIGH (gedrueckt=HIGH; z. B. NO vs. NC). Wirkt auf L und R. FRAM-persistent |
 | `GETENDSTAT` | Live Endschalter: `L;R` als `0`/`1` (gedrueckt=1), nach `ENDSWAP`/`ENDINV` logisch. Auch bei `ENDSTC=0` (Verdrahtungs-Check) |
-| `GETENDSTC` / `SETENDSTC` | Anzahl Endschalter: `0`=keine, `1`=ein Kontakt (L oder R), `2`=zwei Kontakte. Default Typ 1/2 = 2, SSI/Inklinometer = 0. Typ 4 erlaubt nur `0` oder `2` |
+| `GETENDSTC` / `SETENDSTC` | Anzahl Endschalter: `0`/`1`/`2`. Default Typ 1/2 = 2, Absolut (3/4/5) = 0. Typ 4/5 nur `0` oder `2` |
 | `GETENCCOUNT` | Aktuelle Encoder-Counts (Rohwert) |
-| `SETENCCOUNT` | Counts live setzen; **Winkel folgt automatisch** aus Counts+CPR (+DGOFFSET). Speichert Counts **und** berechneten Winkel in FRAM-POS. Typ 4: NAK. Checksumme `(src+dst)Ãƒâ€”100+countÃƒâ€”100` Ã¢â‚¬â€ Beispiel `#0:20:SETENCCOUNT:12345:12365$` |
-| `SETPOSHERE` | Ã¢â‚¬Å¾Hier ist Winkel XÃ¢â‚¬Å“: setzt die **passenden Counts** zu X und speichert beides in FRAM (braucht CPR + `SETMAXDG`). Checksumme wie `SETPOSDG` Ã¢â‚¬â€ Beispiel 0Ã‚Â°: `#0:20:SETPOSHERE:0,00:20$` |
-| `SETENCZERO` | Typ 1/2: Soft-Zero. Typ 3: SSI-Hardware-Null (SET0) + Turn zurÃƒÂ¼cksetzen. Typ 4: NAK (Kalibrierung am Inklinometer) |
+| `SETENCCOUNT` | Counts live setzen. Typ 4/5: NAK. |
+| `SETPOSHERE` | Hier ist Winkel X. Typ 5: Soft-Zero so setzen, dass aktuelle Rohposition = X. Typ 4: NAK. |
+| `SETENCZERO` | Typ 1/2 Soft-Zero. Typ 3 SSI-Hardware-Null. Typ 4 NAK. Typ 5 Soft-Zero (aktuelle Rohposition = 0°, FRAM Runtime). |
 | `GETENCCAX` / `SETENCCAX` | Counts pro 360Ã‚Â° fÃƒÂ¼r Motorachse (Typ 1) |
 | `GETENCCRI` / `SETENCCRI` | Counts pro 360Ã‚Â° fÃƒÂ¼r Ring/Abtrieb (Typ 2) |
 | `GETENCTURN` / `SETENCTURN` | Soft-Turn 0/1 (nur SSI, ÃƒÅ“berdrehen >360Ã‚Â°) |
@@ -235,10 +237,54 @@ Winkelangaben typisch als Grad mit Komma (`12,50` = 12,50Ã‚Â°). Intern: Deg
 | `GETANTNAME1`/`2`/`3` / `SETANTNAME1`/`2`/`3` | Antennennamen (max. 9 Zeichen, keine `:`/`;`); NVS `an1`/`an2`/`an3`, nur fuer den Controller |
 | `GETASELECT` / `SETASELECT` | Aktuell gewaehlte Antenne (1/2/3, Default 1); nur Identifikation/Zustand, NVS `asel`, keine Logik in dieser Firmware. Nur bei RotorType 1 (AZ) aktiv Ã¢â‚¬â€ bei RotorType 2/3 (EL) `NAK ...:DISABLED` |
 | `GETTEMPA` / `GETTEMPM` | Umgebungs- / Motortemperatur |
-| `GETIS` | Strommesswert (nach Offset) |
+| `GETIS` | Strommesswert (nach Offset): BTN = mV, DRV = mA |
+| `GETIWARN` / `SETIWARN` | Soft-Warnschwelle (BTN: mV, DRV: mA) |
+| `GETIMAX` / `SETIMAX` | Hard-Stop-Schwelle (BTN: mV, DRV: mA) |
+| `GETHWVAR` | Platinen-Variante: `1` = BTN8982, `2` = DRV8701E |
+| `GETDRVSTAT` | Nur DRV: `nFAULT;SNSOUT` als `0/1` (1 = aktiv); BTN → NAK `NOTDRV` |
 | `GETWIND` / `SETWINDENABLE` | Wind (soweit Hardware) |
 
-Weitere Kommandos (Homing-PWM, Stall, Load-Bins, Antennenanzeige, Ã¢â‚¬Â¦) siehe Implementierung in `src/Rs485Dispatcher.cpp`.
+Weitere Kommandos (Homing-PWM, Stall, Load-Bins, Antennenanzeige, …) siehe Implementierung in `src/Rs485Dispatcher.cpp`.
+
+## Hardware-Varianten (BTN8982 / DRV8701E)
+
+Beim Boot erkennt die Firmware die Platine automatisch **vor** `motor.begin()` über GPIO16 (IS2):
+
+| Erkennung | Variante | Treiber |
+|-----------|----------|---------|
+| IS2 ≈ 0 V (Enable/nSLEEP noch LOW) | `1` BTN8982 | Dual-Halfbridge, IS1+IS2 analog |
+| IS2 > 2,0 V (SNSOUT-Pull-up) | `2` DRV8701E | PH/EN, Strom nur SO an IS1 |
+
+**DRV8701E-Anschluss:** GPIO6 = PH, GPIO7 = EN (PWM), GPIO21 = nSLEEP, GPIO15 = SO, GPIO16 = SNSOUT, GPIO3 = nFAULT. Shunt 0,01 Ω → \(I_{mA} = (U_{mV}-U_{off})\cdot 5\).
+
+- BTN: `GETIS` / IWARN / IMAX in **mV** (Defaults 250 / 350)
+- DRV: dieselben Befehle in **mA** (Defaults 4000 / 6000 beim ersten Erkennen / Platinenwechsel)
+- DRV: nFAULT LOW → Fehler **19** (`SE_DRV_FAULT`); SNSOUT LOW bei Ansteuerung → Warnung **7** (`SW_DRV_ILIMIT`)
+- SoftAP-Status zeigt Hardware und Strom inkl. Einheit
+
+## Encoder Typ 5: HH12 / AS5045 (Elevation)
+
+Magnetischer Absolutgeber (12 Bit) per Bitbang an **CLK IO10, DATA IO11, CS IO5** (exklusiv zu PCNT Typ 1/2).
+
+- Kein Homing; `GETREF=1` sobald Messungen frisch sind (<200 ms)
+- Soft-Zero: `SETENCZERO` oder `SETPOSHERE:x` — Nullpunkt in FRAM Runtime
+- `SETENCINV` / `SETINCINVROT` dreht die Richtung (sofort, FRAM-persistent)
+- Lage wie Typ 4 (lokal im Rotor, kein Sensor-Proxy): `SETINCMOUNT`, `SETINCCAL`, `SETINCLIM180`, Diagnose `GETINCDG`
+- Andere `SETINC*`/`GETINC*` → `NAK …:NOSUP`
+- Default Achse **0..90°** (`amax=9000`); Wrap >270° → negativ (knapp unter Null); 180…270° bleiben positiv (Überfahrt)
+- Wind bleibt verfügbar (kein Pin-Konflikt mit IO8/9)
+- Diagnose: `GETHH12STAT` → `raw;status;valid;errCount;zeroRaw`
+- Treiber: [`lib/HH12`](lib/HH12)
+
+### HH12 Lage-Befehle (gleiche Namen wie Typ 4)
+
+| Befehl | Wirkung |
+|--------|---------|
+| `SETINCINVROT` / `GETINCINVROT` | Richtung (alias `ENCINV`) |
+| `SETINCMOUNT` / `GETINCMOUNT` | Montage 0/90/180/270° |
+| `SETINCCAL` / `GETINCCAL` | Feinoffset Grad (−180…+180), zusätzlich zum Soft-Zero |
+| `SETINCLIM180` / `GETINCLIM180` | Soft-Limit 0…180 |
+| `GETINCDG` | Winkel nach Zero/Invert/Mount/Cal (ohne amax-Clamp) |
 
 ## Encoder Typ 4: Inklinometer (Elevation)
 
@@ -256,7 +302,7 @@ Absolutwinkel vom [Inklinometer_IIS2ICLXTR](https://github.com/DK8DE/Inklinomete
 
 ### Inklinometer-Konfiguration (SETINC / GETINC)
 
-Alle folgenden Kommandos gelten **nur bei** `SETENCTYPE:4`. Bei anderem Encoder-Typ antwortet der Rotor mit `NAK_Ã¢â‚¬Â¦:ENCTYPE`. Der Rotor leitet den Befehl ueber Serial2 an das Inklinometer weiter und mappt die Sensor-Antwort auf das Rotor-Checksum-Frame.
+Bei **`SETENCTYPE:4`** leitet der Rotor die Befehle ueber Serial2 an das Inklinometer weiter. Bei **`SETENCTYPE:5` (HH12)** werden `INVROT`/`MOUNT`/`CAL`/`LIM180`/`DG` lokal ausgewertet; alle anderen INC-Suffixe liefern `NAK …:NOSUP`. Bei anderem Encoder-Typ: `NAK …:ENCTYPE`.
 
 **Allgemeine Regeln**
 

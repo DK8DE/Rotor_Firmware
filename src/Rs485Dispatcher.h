@@ -125,22 +125,29 @@ struct Rs485DispatcherConfig {
   int32_t*  homeExpectedCountsRing  = nullptr;
   int32_t*  homeExpectedCountsMotor = nullptr;
 
-  // EncoderType (1=MOTOR_AXIS, 2=RING_OUTPUT, 3=ABSOLUTE_SSI).
+  // EncoderType (1=MOTOR_AXIS, 2=RING_OUTPUT, 3=ABSOLUTE_SSI, 4=INCLINO, 5=HH12).
   uint8_t*  encTypeU8 = nullptr;
 
   // Anzahl Endschalter: 0=keine, 1=ein Kontakt (L||R), 2=zwei Kontakte.
   uint8_t*  endstopCount = nullptr;
 
   // Encoder-/Motor-/Endschalter-Invert (FRAM flags bit2..4)
-  bool*     encInvert = nullptr;  // Typ 1/2/3; Typ 4 → NAK ENCTYPE
+  bool*     encInvert = nullptr;  // Typ 1/2/3/5; Typ 4 → NAK ENCTYPE
   bool*     motInvert = nullptr;  // PWM-Polaritaet (alle Typen)
   bool*     endSwap   = nullptr;  // Endschalter L/R logisch tauschen
   bool*     endInv    = nullptr;  // Endschalter aktiv HIGH (1) / aktiv LOW (0, Default)
 
+  // Typ 5 Soft-Zero / INC-Pipeline (FRAM Runtime)
+  uint16_t* hh12ZeroRaw = nullptr;
+  bool*     hh12ZeroValid = nullptr;
+  uint16_t* hh12MountDeg = nullptr;  // 0/90/180/270
+  int32_t*  hh12CalDeg01 = nullptr;
+  bool*     hh12Lim180 = nullptr;
+
   // Getriebespiel (Deg01), fuer manuelle Referenz ohne Homing.
   int32_t*  backlashDeg01 = nullptr;
 
-  // EncoderAxis (fuer SSI-Referenzpruefung bei ENCTYPE=3)
+  // EncoderAxis (fuer SSI-/HH12-Referenzpruefung bei ENCTYPE=3/5)
   EncoderAxis* encoderAxis = nullptr;
 
   // Motor (SETMOTINV → setPolarityInvert)

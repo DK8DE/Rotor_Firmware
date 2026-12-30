@@ -16,6 +16,7 @@ enum SafetyWarnCode : uint8_t {
   SW_DRAG_DECREASE = 4, // Gleichmaessig weniger Reibung (z.B. Antenne fehlt)
   SW_TEMP_AMBIENT_HIGH = 5, // Umgebung zu warm
   SW_TEMP_MOTOR_HIGH   = 6, // Motor zu warm
+  SW_DRV_ILIMIT        = 7, // DRV8701: SNSOUT LOW (interne Strombegrenzung aktiv)
 };
 
 // Fehler (werden gelatched, Motor stoppt)
@@ -28,6 +29,7 @@ enum SafetyErrorCode : uint8_t {
   SE_STALL      = 16,  // Encoder: keine nennenswerte Bewegung trotz Ansteuerung
   SE_HOME_FAIL  = 17,  // Homing: Segment-Timeout / interner Homing-Fehler
   SE_POS_TIMEOUT = 18, // Positionsfahrt: Ziel nicht innerhalb posTimeoutMs erreicht
+  SE_DRV_FAULT   = 19, // DRV8701: nFAULT LOW
 };
 
 struct SafetyConfig {
@@ -92,7 +94,12 @@ struct SafetyConfig {
   // Stromueberwachung aktiv
   bool currentMonitorEnabled = true;
 
-  // IS Grenzwerte in mV (Mittelwert)
+  // Platinen-Variante (setzt Einheiten und Kanalwahl)
+  HwVariant hwVariant = HW_BTN8982;
+
+  // IS Grenzwerte (Mittelwert):
+  // - BTN8982: mV am ADC (nach Offset)
+  // - DRV8701: mA (aus SO: (mV-Offset)*5 bei Shunt 0,01 Ohm, Gain 20)
   uint32_t isSoftWarnMv = 900;
   uint32_t isHardStopMv = 1200;
 
@@ -166,16 +173,16 @@ struct SafetyIsSnapshot {
   uint32_t adc1 = 0;
   uint32_t adc2 = 0;
 
-  // Rohwerte (mV) NACH Offset-Abzug (clamp >= 0)
-  // Das sind die Werte, die fuer Filter/Schwellen verwendet werden.
+  // Werte NACH Offset (und ggf. mA-Umrechnung beim DRV)
+  // Einheit: BTN = mV, DRV = mA (Kanal 2 beim DRV immer 0)
   uint32_t raw1 = 0;
   uint32_t raw2 = 0;
 
-  // Mittelwerte (mV)
+  // Mittelwerte (gleiche Einheit wie raw*)
   uint32_t avg1 = 0;
   uint32_t avg2 = 0;
 
-  // Peaks seit Start (mV)
+  // Peaks seit Start
   uint32_t peak1 = 0;
   uint32_t peak2 = 0;
 
@@ -308,6 +315,7 @@ public:
 private:
   void updateIsSampling(uint32_t nowMs);
   void updateIsProtection(uint32_t nowMs);
+  void updateDrvSignals(uint32_t nowMs, bool moveWanted);
 
   // Endschalter entprellen (Roh -> stabil)
   void updateEndstopDebounce(uint32_t nowMs);
@@ -361,6 +369,11 @@ private:
   uint32_t _lastIsSampleMs = 0;
   uint32_t _graceUntilMs = 0;
   uint32_t _hardOverSinceMs = 0;
+
+  // DRV nFAULT Entprellung
+  bool     _drvFaultRaw = false;
+  bool     _drvFaultStable = false;
+  uint32_t _drvFaultChangeMs = 0;
 
   // MotionController-Bremssequenz aktiv (STOP / Richtungswechsel).
   // Wenn true, wird die Encoder-Stall-Erkennung ausgesetzt.

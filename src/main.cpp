@@ -44,6 +44,11 @@
 #define ENC_SSI_DATA_PIN  9
 #define ENC_SSI_ZERO_PIN  4
 
+// HH12 / AS5045 (ENCTYPE=5) — nutzt dieselben GPIOs wie PCNT A/B/Z (exklusiv)
+#define ENC_HH12_CLK_PIN  10
+#define ENC_HH12_DATA_PIN 11
+#define ENC_HH12_CS_PIN   5
+
 // ============================================================================
 // RS485
 // ============================================================================
@@ -265,7 +270,16 @@ static float g_homeReturnRampDeg = 30.0f;
 //     Encoder-Welle und Abtriebsachse laufen 1:1 — ssiAngleScaleNum/Den = 1/1.
 // - ENCTYPE_INCLINOMETER:
 //     Inklinometer am Wind-RS485 (Serial2 @115200, #GETDG$) — kein Homing, kein Wind.
+// - ENCTYPE_HH12:
+//     HH12/AS5045 magnetisch (CLK 10, DATA 11, CS 5) — Soft-Zero, Elevation Default 0..90°.
 static EncoderType g_encType = ENCTYPE_MOTOR_AXIS;
+
+// Typ 5 Soft-Zero / INC-Pipeline, persistiert in FRAM Runtime
+static uint16_t g_hh12ZeroRaw = 0;
+static bool g_hh12ZeroValid = false;
+static uint16_t g_hh12MountDeg = 0;   // 0/90/180/270
+static int32_t g_hh12CalDeg01 = 0;    // SETINCCAL
+static bool g_hh12Lim180 = false;
 
 // Rotor-Typ: reine Identifikation fuer die Steuerung (Master), wird aktuell
 // in dieser Firmware NICHT ausgewertet/verwendet.
@@ -586,6 +600,8 @@ static bool g_encInvert = false; // Typ 1/2/3; Typ 4 → SETINCINVROT
 static bool g_motInvert = false; // PWM-Polaritaet
 static bool g_endSwap   = false; // Endschalter L/R logisch tauschen
 static bool g_endInv    = false; // Default aktiv LOW; true=aktiv HIGH (SETENDINV)
+// Letzte in FRAM gespeicherte HW-Variante (0=unbekannt, 1=BTN, 2=DRV)
+static uint8_t g_hwVariantStored = 0;
 
 // Warnschwellen (GradC). <=0 deaktiviert die jeweilige Warnung.
 static float g_tempWarnAmbientC = 0.0f;
@@ -942,6 +958,12 @@ static RotorStoreRefs makeStoreRefs() {
   r.motInvert = &g_motInvert;
   r.endSwap = &g_endSwap;
   r.endInv = &g_endInv;
+  r.hwVariantStored = &g_hwVariantStored;
+  r.hh12ZeroRaw = &g_hh12ZeroRaw;
+  r.hh12ZeroValid = &g_hh12ZeroValid;
+  r.hh12MountDeg = &g_hh12MountDeg;
+  r.hh12CalDeg01 = &g_hh12CalDeg01;
+  r.hh12Lim180 = &g_hh12Lim180;
   r.endstopCount = &g_endstopCount;
   r.antName1 = &g_antName1;
   r.antName2 = &g_antName2;
@@ -955,6 +977,9 @@ static bool isRotorReferenced() {
   }
   if (g_encType == ENCTYPE_INCLINOMETER) {
     return encoder.isInclinoValid();
+  }
+  if (g_encType == ENCTYPE_HH12) {
+    return encoder.isHh12Valid();
   }
   return homing.isReferenced();
 }
@@ -1000,15 +1025,22 @@ void webAppFillLiveJson(char* buf, size_t buflen, const char* ssid, const char* 
 
   // pwm = SETPWM-Soll (g_pwmMaxAbsCmd), nicht Motor-Ist-Duty
   // minPwm/maxPwm: Grenzen fuer SoftAP-Tab Bewegen (SETMINPWM / SETMAXPWM)
+  const HwVariant hw = board.getHwVariant();
+  const SafetyIsSnapshot isSnap = safety.getIsSnapshot();
+  const uint32_t isVal = (hw == HW_DRV8701)
+                             ? isSnap.avg1
+                             : ((isSnap.avg1 > isSnap.avg2) ? isSnap.avg1 : isSnap.avg2);
   snprintf(buf, buflen,
            "{\"angle\":%.2f,\"tempA\":%.1f,\"tempM\":%.1f,\"fw\":\"%s\","
            "\"homed\":%d,\"encType\":%u,\"pwm\":%.1f,\"minPwm\":%.1f,\"maxPwm\":%.1f,"
            "\"windEn\":%d,\"windKmh\":%.1f,\"windDir\":%.1f,"
+           "\"hwVar\":%u,\"is\":%lu,\"isUnit\":\"%s\","
            "\"uptime\":%lu,\"heap\":%u,\"ssid\":\"%s\",\"ip\":\"%s\",\"uid\":\"%s\"}",
            (double)angle, (double)temps.getAmbientC(), (double)temps.getMotorC(),
            FW_VERSION_STRING, isRotorReferenced() ? 1 : 0, (unsigned)g_encType,
            (double)g_pwmMaxAbsCmd, (double)g_minPwm, (double)g_pwmMaxAbsNv,
            windEn ? 1 : 0, (double)windKmh, (double)windDir,
+           (unsigned)hw, (unsigned long)isVal, (hw == HW_DRV8701) ? "mA" : "mV",
            (unsigned long)(millis() / 1000UL), (unsigned)ESP.getFreeHeap(),
            ssid ? ssid : "", ip ? ip : "", uid);
 }
@@ -1116,7 +1148,7 @@ void webAppFillSetupStateJson(char* buf, size_t buflen) {
   webJsonEscape(warnS, warnEsc, sizeof(warnEsc));
   webJsonEscape(verS.length() ? verS : String(FW_VERSION_STRING), verEsc, sizeof(verEsc));
 
-  // Typ-4 INC Istwerte (best effort; Timeout -> leer)
+  // Typ-4/5 INC Istwerte (best effort; Timeout -> leer)
   char incSwap[8] = "";
   char incCal[24] = "";
   char incMount[8] = "";
@@ -1126,16 +1158,18 @@ void webAppFillSetupStateJson(char* buf, size_t buflen) {
   char incInvRef[8] = "";
   char incInvSen[8] = "";
   char incInvRot[8] = "";
-  if (g_encType == ENCTYPE_INCLINOMETER) {
+  if (g_encType == ENCTYPE_INCLINOMETER || g_encType == ENCTYPE_HH12) {
     String s;
-    if (webLocalCmd("GETINCSWAPXY", "", s)) { strncpy(incSwap, s.c_str(), sizeof(incSwap) - 1); }
+    if (g_encType == ENCTYPE_INCLINOMETER) {
+      if (webLocalCmd("GETINCSWAPXY", "", s)) { strncpy(incSwap, s.c_str(), sizeof(incSwap) - 1); }
+      if (webLocalCmd("GETINCFILT", "", s)) { strncpy(incFilt, s.c_str(), sizeof(incFilt) - 1); }
+      if (webLocalCmd("GETINCWLAN", "", s)) { strncpy(incWlan, s.c_str(), sizeof(incWlan) - 1); }
+      if (webLocalCmd("GETINCINVREF", "", s)) { strncpy(incInvRef, s.c_str(), sizeof(incInvRef) - 1); }
+      if (webLocalCmd("GETINCINVSEN", "", s)) { strncpy(incInvSen, s.c_str(), sizeof(incInvSen) - 1); }
+    }
     if (webLocalCmd("GETINCCAL", "", s)) { strncpy(incCal, s.c_str(), sizeof(incCal) - 1); }
     if (webLocalCmd("GETINCMOUNT", "", s)) { strncpy(incMount, s.c_str(), sizeof(incMount) - 1); }
-    if (webLocalCmd("GETINCFILT", "", s)) { strncpy(incFilt, s.c_str(), sizeof(incFilt) - 1); }
     if (webLocalCmd("GETINCLIM180", "", s)) { strncpy(incLim, s.c_str(), sizeof(incLim) - 1); }
-    if (webLocalCmd("GETINCWLAN", "", s)) { strncpy(incWlan, s.c_str(), sizeof(incWlan) - 1); }
-    if (webLocalCmd("GETINCINVREF", "", s)) { strncpy(incInvRef, s.c_str(), sizeof(incInvRef) - 1); }
-    if (webLocalCmd("GETINCINVSEN", "", s)) { strncpy(incInvSen, s.c_str(), sizeof(incInvSen) - 1); }
     if (webLocalCmd("GETINCINVROT", "", s)) { strncpy(incInvRot, s.c_str(), sizeof(incInvRot) - 1); }
   }
 
@@ -1145,7 +1179,7 @@ void webAppFillSetupStateJson(char* buf, size_t buflen) {
       "\"fw\":\"%s\",\"err\":\"%s\",\"warn\":\"%s\","
       "\"encType\":%u,\"endstc\":%u,\"rotorType\":%u,"
       "\"amin\":%.2f,\"amax\":%.2f,\"arrtol\":%.2f,"
-      "\"minPwm\":%.1f,\"iwarn\":%lu,\"imax\":%lu,"
+      "\"minPwm\":%.1f,\"iwarn\":%lu,\"imax\":%lu,\"hwVar\":%u,\"isUnit\":\"%s\","
       "\"homePwm\":%.1f,\"homeSeekPwm\":%.1f,\"ramp\":%.1f,"
       "\"windEn\":%d,\"windKmh\":%.1f,\"windDir\":%.1f,\"windDirOf\":%.1f,"
       "\"tempA\":%.1f,\"tempM\":%.1f,\"swapTmp\":%d,"
@@ -1161,6 +1195,8 @@ void webAppFillSetupStateJson(char* buf, size_t buflen) {
       (double)g_axisMinDeg01 / 100.0, (double)g_axisMaxDeg01 / 100.0,
       (double)g_arriveTolDeg01 / 100.0,
       (double)g_minPwm, (unsigned long)g_isSoftWarnMv, (unsigned long)g_isHardStopMv,
+      (unsigned)board.getHwVariant(),
+      (board.getHwVariant() == HW_DRV8701) ? "mA" : "mV",
       (double)g_homeFastPwmPercent, (double)g_homeSeekMinPwmPercent, (double)g_rampDistDeg,
       windEn ? 1 : 0, (double)windKmh, (double)windDir, (double)g_windDirOffsetDeg,
       (double)temps.getAmbientC(), (double)temps.getMotorC(), g_tempSwapSensors ? 1 : 0,
@@ -1349,7 +1385,9 @@ void setup() {
   if (g_encType == ENCTYPE_ABSOLUTE_SSI || g_encType == ENCTYPE_INCLINOMETER) {
     g_windEnable = false;
   }
-  if (g_encType == ENCTYPE_INCLINOMETER && g_endstopCount == 1) {
+  // Typ 5 teilt keine Pins mit Wind — Wind bleibt verfügbar.
+  if ((g_encType == ENCTYPE_INCLINOMETER || g_encType == ENCTYPE_HH12) &&
+      g_endstopCount == 1) {
     g_endstopCount = 0;
   }
 
@@ -1375,6 +1413,40 @@ void setup() {
     board.startInclinoTask();
   }
 
+  // -------------------------
+  // HW-Variante (vor motor.begin: Enable/nSLEEP noch Pulldown-LOW)
+  // -------------------------
+  const HwVariant hwVar = board.detectHwVariant();
+  Serial.print("[HW] Variante: ");
+  Serial.println(hwVar == HW_DRV8701 ? "DRV8701E" : "BTN8982");
+
+  // LB-LED: Erkennung sichtbar machen — BTN 10× schnell, DRV 5× schnell
+  {
+    const int blinks = (hwVar == HW_DRV8701) ? 5 : 10;
+    constexpr uint32_t kHalfMs = 60;
+    for (int i = 0; i < blinks; i++) {
+      board.setLed(true);
+      delay(kHalfMs);
+      board.setLed(false);
+      delay(kHalfMs);
+    }
+  }
+
+  // Bei erstem Boot oder Platinenwechsel Strom-Defaults der Variante setzen
+  if (g_hwVariantStored == 0 || g_hwVariantStored != (uint8_t)hwVar) {
+    if (hwVar == HW_DRV8701) {
+      g_isSoftWarnMv = 4000;  // mA
+      g_isHardStopMv = 6000;  // mA
+    } else {
+      g_isSoftWarnMv = 250;   // mV
+      g_isHardStopMv = 350;   // mV
+    }
+    g_hwVariantStored = (uint8_t)hwVar;
+    if (g_storeOk) (void)g_store.saveConfig();
+    Serial.println("[HW] Strom-Defaults fuer erkannte Variante uebernommen");
+  }
+
+  motor.setDriveMode(hwVar == HW_DRV8701 ? DRIVE_PH_EN : DRIVE_IN1_IN2);
   motor.begin(PWM_GPIO_IN1, PWM_GPIO_IN2, ENABLE_GPIO, PWM_FREQUENCY_HZ, 10UL * 1000UL * 1000UL);
   motor.setPolarityInvert(g_motInvert);
 
@@ -1382,6 +1454,7 @@ void setup() {
   // Wichtig: Wir lassen den Treiber ENABLED, weil manche Hardware den IS-Pegel
   // im "enabled" Zustand geringfuegig anders haben kann als komplett disabled.
   // Bewegung ist ausgeschlossen, weil PWM=0 und keine Bremse aktiv ist.
+  // DRV: nSLEEP HIGH, EN=LOW — SO-Offset bei stillstehender Bruecke.
   motor.enable(true);
   motor.brake(false);
   motor.stopPwm();
@@ -1394,7 +1467,11 @@ void setup() {
   if (g_isAutoCalEnabled) {
     delay(g_isAutoCalSettleMs);
     g_isAutoOffset1Mv = measureIsOffsetMv(true);
-    g_isAutoOffset2Mv = measureIsOffsetMv(false);
+    if (hwVar == HW_DRV8701) {
+      g_isAutoOffset2Mv = 0; // IS2 = SNSOUT digital, kein Offset
+    } else {
+      g_isAutoOffset2Mv = measureIsOffsetMv(false);
+    }
   } else {
     g_isAutoOffset1Mv = 0;
     g_isAutoOffset2Mv = 0;
@@ -1408,6 +1485,7 @@ void setup() {
   // Safety
   // -------------------------
   safetyCfg = SafetyConfig{};
+  safetyCfg.hwVariant = hwVar;
   // Endschalter-Sperre nur wenn gewuenscht UND mindestens ein Kontakt konfiguriert.
   safetyCfg.restrictEndstops = g_restrictEndstops && (g_endstopCount > 0);
   safetyCfg.latchErrorOnEndstop = true;
@@ -1419,7 +1497,7 @@ void setup() {
   // Richtungskonvention PWM <-> Endschalter
   safetyCfg.dutyPositiveMovesRightEndstop = g_safetyDutyPositiveMovesRightEndstop;
 
-  // Stromueberwachung (IS)
+  // Stromueberwachung (BTN: mV, DRV: mA — gleiche Felder)
   safetyCfg.currentMonitorEnabled = g_currentMonitorEnabled;
   safetyCfg.isSoftWarnMv = g_isSoftWarnMv;
   safetyCfg.isHardStopMv = g_isHardStopMv;
@@ -1455,6 +1533,13 @@ void setup() {
     safetyCfg.stallCountsPerRev = 0;
     if (safetyCfg.stallMinCounts > 5u) {
       safetyCfg.stallMinCounts = 5u;
+    }
+  } else if (g_encType == ENCTYPE_HH12) {
+    // Synthetische Deg01-Counts; 3 HH12-Schritte ≈ 27 Deg01
+    safetyCfg.stallAbsoluteEncoder = false;
+    safetyCfg.stallCountsPerRev = 0;
+    if (safetyCfg.stallMinCounts > 27u) {
+      safetyCfg.stallMinCounts = 27u;
     }
   }
 
@@ -1498,6 +1583,19 @@ void setup() {
     ecfg.countsPerRevActual = 36000; // 1 Count = 1 Deg01
     ecfg.zEnabled = false;
     ecfg.zCorrEnabled = false;
+  } else if (g_encType == ENCTYPE_HH12) {
+    ecfg.hh12ClkPin = ENC_HH12_CLK_PIN;
+    ecfg.hh12DataPin = ENC_HH12_DATA_PIN;
+    ecfg.hh12CsPin = ENC_HH12_CS_PIN;
+    ecfg.hh12ZeroRaw = g_hh12ZeroValid ? g_hh12ZeroRaw : 0;
+    ecfg.hh12MountDeg = g_hh12MountDeg;
+    ecfg.hh12CalDeg01 = g_hh12CalDeg01;
+    ecfg.hh12Lim180 = g_hh12Lim180;
+    ecfg.rangeDegOffsetDeg01 = 0;
+    ecfg.axisMaxDeg01 = (g_axisMaxDeg01 > 0) ? g_axisMaxDeg01 : 9000;
+    ecfg.countsPerRevActual = 36000; // 1 Count = 1 Deg01
+    ecfg.zEnabled = false;
+    ecfg.zCorrEnabled = false;
   } else {
     ecfg.rangeDegOffsetDeg01 = g_dgOffsetDeg01;
     ecfg.axisMaxDeg01 = g_axisMaxDeg01;
@@ -1524,7 +1622,7 @@ void setup() {
   if (!encoder.begin(ecfg)) {
     if (g_debug) Serial.println("FEHLER: Encoder begin() fehlgeschlagen!");
   }
-  // Encoder-Richtung (Typ 1/2 Counts; Typ 3 ssiInvertDirection; Typ 4 ignoriert)
+  // Encoder-Richtung (Typ 1/2 Counts; Typ 3 ssiInvertDirection; Typ 4 ignoriert; Typ 5 Soft)
   if (g_encType != ENCTYPE_INCLINOMETER) {
     encoder.setInvertDirection(g_encInvert);
   }
@@ -1539,9 +1637,10 @@ void setup() {
   }
 
   // -------------------------
-  // Homing (nur Typ 1/2 — Typ 3/4: Absolutlage ohne Homing-Seek)
+  // Homing (nur Typ 1/2 — Typ 3/4/5: Absolutlage ohne Homing-Seek)
   // -------------------------
-  if (g_encType != ENCTYPE_ABSOLUTE_SSI && g_encType != ENCTYPE_INCLINOMETER) {
+  if (g_encType != ENCTYPE_ABSOLUTE_SSI && g_encType != ENCTYPE_INCLINOMETER &&
+      g_encType != ENCTYPE_HH12) {
   HomingConfig hcfg;
   hcfg = HomingConfig{};
   hcfg.fastPwmPercent = g_homeFastPwmPercent;
@@ -1813,6 +1912,13 @@ dcfg.anemoOffsetKmh     = &g_anemoOffsetKmh;
 // Masthoehe (m)
 dcfg.mastHeightM        = &g_mastHeightM;
 
+// Typ 5 Soft-Zero / INC-Pipeline
+dcfg.hh12ZeroRaw        = &g_hh12ZeroRaw;
+dcfg.hh12ZeroValid      = &g_hh12ZeroValid;
+dcfg.hh12MountDeg       = &g_hh12MountDeg;
+dcfg.hh12CalDeg01       = &g_hh12CalDeg01;
+dcfg.hh12Lim180         = &g_hh12Lim180;
+
 // Windrichtung-Offset (Grad)
 dcfg.windDirOffsetDeg   = &g_windDirOffsetDeg;
 
@@ -2014,7 +2120,8 @@ static void updatePwmMaxApplied(uint32_t dtMs) {
 // - Wenn man sie waehrend der Bewegung aendert, "springt" die angezeigte Gradposition
 //   entsprechend leicht. Sinnvoll ist daher: aendern im Stillstand.
 static void updateEncoderRangeOffsetApplied() {
-  if (g_encType == ENCTYPE_ABSOLUTE_SSI || g_encType == ENCTYPE_INCLINOMETER) return;
+  if (g_encType == ENCTYPE_ABSOLUTE_SSI || g_encType == ENCTYPE_INCLINOMETER ||
+      g_encType == ENCTYPE_HH12) return;
   static int32_t s_lastOff = INT32_MIN;
   if (s_lastOff == g_dgOffsetDeg01) return;
   s_lastOff = g_dgOffsetDeg01;
@@ -2078,6 +2185,9 @@ void loop() {
   if (g_encType == ENCTYPE_INCLINOMETER) {
     homing.setReferenced(encoder.isInclinoValid());
   }
+  if (g_encType == ENCTYPE_HH12) {
+    homing.setReferenced(encoder.isHh12Valid());
+  }
   if (g_encType == ENCTYPE_ABSOLUTE_SSI) {
     homing.setReferenced(encoder.isSsiValid());
 
@@ -2136,7 +2246,8 @@ void loop() {
     }
   }
 
-  if (g_encType != ENCTYPE_ABSOLUTE_SSI && g_encType != ENCTYPE_INCLINOMETER) {
+  if (g_encType != ENCTYPE_ABSOLUTE_SSI && g_encType != ENCTYPE_INCLINOMETER &&
+      g_encType != ENCTYPE_HH12) {
   homing.update(nowMs);
   rs485Dispatcher.updateHomingKickRetry(nowMs);
   }
@@ -2150,7 +2261,8 @@ void loop() {
   // - Wir ueberschreiben KEINEN bereits existierenden Safety-Fault (z.B. SE_STALL/SE_TIMEOUT).
   // - Quittierung erfolgt (wie gewuenscht) nur ueber SETREF (Rs485Dispatcher->clearFault()).
   static bool s_homeFailLatched = false;
-  if (g_encType != ENCTYPE_ABSOLUTE_SSI && g_encType != ENCTYPE_INCLINOMETER) {
+  if (g_encType != ENCTYPE_ABSOLUTE_SSI && g_encType != ENCTYPE_INCLINOMETER &&
+      g_encType != ENCTYPE_HH12) {
   if (homing.getState() == HOME_ERROR) {
     if (!safety.isFault() && !s_homeFailLatched) {
       safety.triggerEmergencyStop(SE_HOME_FAIL);
@@ -2222,7 +2334,8 @@ void loop() {
       s_prevHomingActive && !homingActive && isRotorReferenced() &&
       (g_encType == ENCTYPE_MOTOR_AXIS || g_encType == ENCTYPE_RING_OUTPUT);
   s_prevHomingActive =
-      (g_encType != ENCTYPE_ABSOLUTE_SSI && g_encType != ENCTYPE_INCLINOMETER) &&
+      (g_encType != ENCTYPE_ABSOLUTE_SSI && g_encType != ENCTYPE_INCLINOMETER &&
+       g_encType != ENCTYPE_HH12) &&
       homingActive;
 
   if (justFinishedHoming) {
@@ -2343,8 +2456,9 @@ void loop() {
   // Typ 1/2: RAW-Counts, damit Z-Korrektur keinen Fake-Fortschritt erzeugt.
   const long safetyEncCounts =
       (g_encType == ENCTYPE_ABSOLUTE_SSI) ? encoder.getCountsExtended()
-      : (g_encType == ENCTYPE_INCLINOMETER) ? encoder.getCountsDefault()
-                                           : encoder.getCountsRaw();
+      : (g_encType == ENCTYPE_INCLINOMETER || g_encType == ENCTYPE_HH12)
+            ? encoder.getCountsDefault()
+            : encoder.getCountsRaw();
   {
     int32_t posDeg01 = 0;
     if (encoder.getPositionDeg01(posDeg01)) {

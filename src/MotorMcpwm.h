@@ -5,9 +5,18 @@
 #include "driver/gpio.h"
 #include "esp_err.h"
 
+enum MotorDriveMode : uint8_t {
+  DRIVE_IN1_IN2 = 0,  // BTN8982: IN1/IN2 PWM, Enable separat
+  DRIVE_PH_EN   = 1,  // DRV8701E: pinIn1=PH (statisch), pinIn2=EN (PWM)
+};
+
 class MotorMcpwm {
 public:
   MotorMcpwm() = default;
+
+  // Vor begin() setzen (Default: IN1/IN2).
+  void setDriveMode(MotorDriveMode mode) { _driveMode = mode; }
+  MotorDriveMode getDriveMode() const { return _driveMode; }
 
   bool begin(int pinIn1,
              int pinIn2,
@@ -28,9 +37,9 @@ public:
   // Stop nur PWM (beide LOW), Enable bleibt unveraendert
   void stopPwm();
 
-  // Aktive Bremse (dynamisch): beide Ausgaenge HIGH.
-  // on=true  => Bremse aktiv (H-Bruecke kurzgeschlossen -> bremst schnell)
-  // on=false => Bremse aus (Ausgaenge wieder im normalen PWM/STOP-Modus)
+  // Bremse:
+  // - IN1/IN2: beide Ausgaenge HIGH (dynamische Bremse)
+  // - PH/EN: EN=LOW (Slow Decay / Coast-Stop — nie beide HIGH)
   void brake(bool on);
   bool isBraking() const { return _brakeActive; }
 
@@ -51,12 +60,15 @@ private:
   void setTezAction(mcpwm_gen_handle_t gen, bool high);
   void setCompare(mcpwm_cmpr_handle_t cmp, uint32_t ticks);
   void setChannelPwmActive(bool chanAActive, float dutyAbsPercent);
+  // Generator dauerhaft HIGH oder LOW (TEZ/FULL/Compare)
+  void setGeneratorStatic(mcpwm_gen_handle_t gen, mcpwm_cmpr_handle_t cmp, bool high);
 
 private:
   int _pinIn1 = -1;
   int _pinIn2 = -1;
   int _pinEnable = -1;
 
+  MotorDriveMode _driveMode = DRIVE_IN1_IN2;
   bool _enableActiveHigh = true;
 
   uint32_t _pwmHz = 20000;

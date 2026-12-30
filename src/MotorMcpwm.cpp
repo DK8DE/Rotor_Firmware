@@ -45,6 +45,43 @@ void MotorMcpwm::setTezAction(mcpwm_gen_handle_t gen, bool high) {
   if (e != ESP_OK) _lastErr = e;
 }
 
+void MotorMcpwm::setGeneratorStatic(mcpwm_gen_handle_t gen, mcpwm_cmpr_handle_t cmp, bool high) {
+  if (!gen) return;
+  const auto act = high ? MCPWM_GEN_ACTION_HIGH : MCPWM_GEN_ACTION_LOW;
+
+  esp_err_t e = mcpwm_generator_set_action_on_timer_event(
+    gen,
+    (mcpwm_gen_timer_event_action_t){
+      .direction = MCPWM_TIMER_DIRECTION_UP,
+      .event = MCPWM_TIMER_EVENT_EMPTY,
+      .action = act
+    }
+  );
+  if (e != ESP_OK) _lastErr = e;
+
+  e = mcpwm_generator_set_action_on_timer_event(
+    gen,
+    (mcpwm_gen_timer_event_action_t){
+      .direction = MCPWM_TIMER_DIRECTION_UP,
+      .event = MCPWM_TIMER_EVENT_FULL,
+      .action = act
+    }
+  );
+  if (e != ESP_OK) _lastErr = e;
+
+  if (cmp) {
+    e = mcpwm_generator_set_action_on_compare_event(
+      gen,
+      (mcpwm_gen_compare_event_action_t){
+        .direction = MCPWM_TIMER_DIRECTION_UP,
+        .comparator = cmp,
+        .action = act
+      }
+    );
+    if (e != ESP_OK) _lastErr = e;
+  }
+}
+
 void MotorMcpwm::setCompare(mcpwm_cmpr_handle_t cmp, uint32_t ticks) {
   if (!cmp) return;
   esp_err_t e = mcpwm_comparator_set_compare_value(cmp, (int)ticks);
@@ -221,8 +258,15 @@ void MotorMcpwm::stopPwm() {
     return;
   }
 
-  setTezAction(_genA, false);
-  setTezAction(_genB, false);
+  if (_driveMode == DRIVE_PH_EN) {
+    // PH beliebig, EN=LOW
+    setGeneratorStatic(_genA, _cmpA, false);
+    setTezAction(_genB, false);
+    setGeneratorStatic(_genB, _cmpB, false);
+  } else {
+    setTezAction(_genA, false);
+    setTezAction(_genB, false);
+  }
 
   if (_cmpATicks != 0) setCompare(_cmpA, 0);
   if (_cmpBTicks != 0) setCompare(_cmpB, 0);
@@ -244,19 +288,27 @@ void MotorMcpwm::brake(bool on) {
   }
 
   if (on) {
-    // ----------------------------------------------------------
-    // Bremse EIN: beide Ausgaenge dauerhaft HIGH
-    // ----------------------------------------------------------
-    // PWM-Status zuruecksetzen (wir wollen kein "Richtungs-PWM" mehr)
+    // PWM-Status zuruecksetzen
     _activeChan = 0;
     _activeTicks = 0;
 
-    // Compare auf 0, damit keine Pulse entstehen
     if (_cmpATicks != 0) setCompare(_cmpA, 0);
     if (_cmpBTicks != 0) setCompare(_cmpB, 0);
     _cmpATicks = 0;
     _cmpBTicks = 0;
 
+    if (_driveMode == DRIVE_PH_EN) {
+      // DRV8701E: EN=LOW = Slow Decay / Stop. Nie beide HIGH (waere Vollgas).
+      setGeneratorStatic(_genA, _cmpA, false);
+      setGeneratorStatic(_genB, _cmpB, false);
+      _dutySigned = 0.0f;
+      _brakeActive = true;
+      return;
+    }
+
+    // ----------------------------------------------------------
+    // BTN: Bremse EIN — beide Ausgaenge dauerhaft HIGH
+    // ----------------------------------------------------------
     // Timer EMPTY -> HIGH
     setTezAction(_genA, true);
     setTezAction(_genB, true);
@@ -383,6 +435,55 @@ void MotorMcpwm::setChannelPwmActive(bool chanAActive, float dutyAbsPercent) {
 
   // 100% -> periodTicks, wir klemmen auf periodTicks-1 (FULL setzt ohnehin LOW)
   ticks = clamp_u32(ticks, 1, _periodTicks - 1);
+
+  // ----------------------------------------------------------
+  // DRV8701E PH/EN: pinIn1=PH (statisch), pinIn2=EN (PWM)
+  // chanAActive=true  => PH HIGH (duty > 0 physisch)
+  // chanAActive=false => PH LOW
+  // ----------------------------------------------------------
+  if (_driveMode == DRIVE_PH_EN) {
+    uint8_t wantChan = chanAActive ? 1 : 2;
+
+    if (_activeChan == wantChan && _activeTicks == ticks) {
+      return;
+    }
+
+    // PH nur bei Richtungswechsel / Start setzen
+    if (_activeChan != wantChan) {
+      setGeneratorStatic(_genA, _cmpA, chanAActive);
+      if (_cmpATicks != 0) setCompare(_cmpA, 0);
+      _cmpATicks = 0;
+
+      // EN: TEZ HIGH, Compare LOW, FULL LOW (wie normaler PWM-Kanal)
+      esp_err_t e = mcpwm_generator_set_action_on_timer_event(
+        _genB,
+        (mcpwm_gen_timer_event_action_t){
+          .direction = MCPWM_TIMER_DIRECTION_UP,
+          .event = MCPWM_TIMER_EVENT_FULL,
+          .action = MCPWM_GEN_ACTION_LOW
+        }
+      );
+      if (e != ESP_OK) _lastErr = e;
+      e = mcpwm_generator_set_action_on_compare_event(
+        _genB,
+        (mcpwm_gen_compare_event_action_t){
+          .direction = MCPWM_TIMER_DIRECTION_UP,
+          .comparator = _cmpB,
+          .action = MCPWM_GEN_ACTION_LOW
+        }
+      );
+      if (e != ESP_OK) _lastErr = e;
+      setTezAction(_genB, true);
+    }
+
+    if (_cmpBTicks != ticks) {
+      setCompare(_cmpB, ticks);
+      _cmpBTicks = ticks;
+    }
+    _activeChan = wantChan;
+    _activeTicks = ticks;
+    return;
+  }
 
   uint8_t wantChan = chanAActive ? 1 : 2;
 

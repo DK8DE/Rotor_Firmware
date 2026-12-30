@@ -116,6 +116,7 @@ void RotorStore::packConfigFromRefs(RotorPersistConfig& out) const {
     if (*r.encType == ENCTYPE_MOTOR_AXIS) out.encTypeU8 = 1;
     else if (*r.encType == ENCTYPE_ABSOLUTE_SSI) out.encTypeU8 = 3;
     else if (*r.encType == ENCTYPE_INCLINOMETER) out.encTypeU8 = 4;
+    else if (*r.encType == ENCTYPE_HH12) out.encTypeU8 = 5;
     else out.encTypeU8 = 2;
   }
 
@@ -194,6 +195,12 @@ void RotorStore::packConfigFromRefs(RotorPersistConfig& out) const {
   if (r.motInvert && *r.motInvert) out.flags = (uint8_t)(out.flags | FRAM_CFG_F_MOT_INVERT);
   if (r.endSwap && *r.endSwap) out.flags = (uint8_t)(out.flags | FRAM_CFG_F_END_SWAP);
   if (r.endInv && *r.endInv) out.flags = (uint8_t)(out.flags | FRAM_CFG_F_END_INV);
+  if (r.hwVariantStored && *r.hwVariantStored != 0) {
+    out.flags = (uint8_t)(out.flags | FRAM_CFG_F_HW_KNOWN);
+    if (*r.hwVariantStored == 2) {
+      out.flags = (uint8_t)(out.flags | FRAM_CFG_F_HW_DRV);
+    }
+  }
 
   if (r.antName1) copyStr(out.antName1, *r.antName1);
   if (r.antName2) copyStr(out.antName2, *r.antName2);
@@ -213,6 +220,7 @@ void RotorStore::unpackConfigToRefs(const RotorPersistConfig& in) {
     if (in.encTypeU8 == 1) *r.encType = ENCTYPE_MOTOR_AXIS;
     else if (in.encTypeU8 == 3) *r.encType = ENCTYPE_ABSOLUTE_SSI;
     else if (in.encTypeU8 == 4) *r.encType = ENCTYPE_INCLINOMETER;
+    else if (in.encTypeU8 == 5) *r.encType = ENCTYPE_HH12;
     else *r.encType = ENCTYPE_RING_OUTPUT;
   }
 
@@ -286,16 +294,28 @@ void RotorStore::unpackConfigToRefs(const RotorPersistConfig& in) {
   if (r.motInvert) *r.motInvert = (in.flags & FRAM_CFG_F_MOT_INVERT) != 0;
   if (r.endSwap) *r.endSwap = (in.flags & FRAM_CFG_F_END_SWAP) != 0;
   if (r.endInv) *r.endInv = (in.flags & FRAM_CFG_F_END_INV) != 0;
+  if (r.hwVariantStored) {
+    if (in.flags & FRAM_CFG_F_HW_KNOWN) {
+      *r.hwVariantStored = (in.flags & FRAM_CFG_F_HW_DRV) ? 2 : 1;
+    } else {
+      *r.hwVariantStored = 0;
+    }
+  }
 
   if (r.endstopCount) {
     const bool isAbs =
         (r.encType && (*r.encType == ENCTYPE_ABSOLUTE_SSI ||
-                       *r.encType == ENCTYPE_INCLINOMETER));
+                       *r.encType == ENCTYPE_INCLINOMETER ||
+                       *r.encType == ENCTYPE_HH12));
     if (in.flags & FRAM_CFG_F_ENDSTOP_COUNT) {
       uint8_t c = in.endstopCount;
       if (c > 2) c = 2;
-      // Typ 4: nur 0 oder 2 Endschalter
-      if (r.encType && *r.encType == ENCTYPE_INCLINOMETER && c == 1) c = 0;
+      // Typ 4/5: nur 0 oder 2 Endschalter
+      if (r.encType &&
+          (*r.encType == ENCTYPE_INCLINOMETER || *r.encType == ENCTYPE_HH12) &&
+          c == 1) {
+        c = 0;
+      }
       *r.endstopCount = c;
     } else {
       // Alter FRAM ohne Flag: Default je Encoder-Typ
@@ -355,7 +375,9 @@ void RotorStore::applyLoadClamps() {
 
   if (r.endstopCount) {
     if (*r.endstopCount > 2) *r.endstopCount = 2;
-    if (r.encType && *r.encType == ENCTYPE_INCLINOMETER && *r.endstopCount == 1) {
+    if (r.encType &&
+        (*r.encType == ENCTYPE_INCLINOMETER || *r.encType == ENCTYPE_HH12) &&
+        *r.endstopCount == 1) {
       *r.endstopCount = 0;
     }
   }
@@ -364,7 +386,8 @@ void RotorStore::applyLoadClamps() {
     if (*r.encType == ENCTYPE_ABSOLUTE_SSI && !_amaxExplicit) {
       *r.axisMaxDeg01 = 36000;
     }
-    if (*r.encType == ENCTYPE_INCLINOMETER && !_amaxExplicit) {
+    if ((*r.encType == ENCTYPE_INCLINOMETER || *r.encType == ENCTYPE_HH12) &&
+        !_amaxExplicit) {
       *r.axisMaxDeg01 = 9000; // Default Elevation 0..90°
     }
     if (*r.axisMaxDeg01 > 72000) *r.axisMaxDeg01 = 72000;
@@ -398,14 +421,59 @@ void RotorStore::packRuntimeFromRefs() {
     if (h > 9999.0f) h = 9999.0f;
     _rtCache.mastHeightM = h;
   }
+  if (_refs.hh12ZeroRaw) {
+    uint16_t z = *_refs.hh12ZeroRaw;
+    if (z >= 4096) z = (uint16_t)(z % 4096);
+    _rtCache.hh12ZeroRaw = z;
+  }
+  if (_refs.hh12ZeroValid) {
+    _rtCache.hh12ZeroValid = *_refs.hh12ZeroValid ? 1 : 0;
+  }
+  if (_refs.hh12Lim180) {
+    _rtCache.hh12Lim180 = *_refs.hh12Lim180 ? 1 : 0;
+  }
+  if (_refs.hh12MountDeg) {
+    uint16_t m = *_refs.hh12MountDeg;
+    if (m != 0 && m != 90 && m != 180 && m != 270) m = 0;
+    _rtCache.hh12MountDeg = m;
+  }
+  if (_refs.hh12CalDeg01) {
+    int32_t c = *_refs.hh12CalDeg01;
+    if (c < -18000) c = -18000;
+    if (c > 18000) c = 18000;
+    _rtCache.hh12CalDeg01 = c;
+  }
 }
 
 void RotorStore::unpackRuntimeToRefs() {
-  if (!_refs.mastHeightM) return;
-  float h = _rtCache.mastHeightM;
-  if (!(h == h) || h < 0.0f) h = 0.0f;
-  if (h > 9999.0f) h = 9999.0f;
-  *_refs.mastHeightM = h;
+  if (_refs.mastHeightM) {
+    float h = _rtCache.mastHeightM;
+    if (!(h == h) || h < 0.0f) h = 0.0f;
+    if (h > 9999.0f) h = 9999.0f;
+    *_refs.mastHeightM = h;
+  }
+  if (_refs.hh12ZeroRaw) {
+    uint16_t z = _rtCache.hh12ZeroRaw;
+    if (z >= 4096) z = (uint16_t)(z % 4096);
+    *_refs.hh12ZeroRaw = z;
+  }
+  if (_refs.hh12ZeroValid) {
+    *_refs.hh12ZeroValid = (_rtCache.hh12ZeroValid != 0);
+  }
+  if (_refs.hh12Lim180) {
+    *_refs.hh12Lim180 = (_rtCache.hh12Lim180 != 0);
+  }
+  if (_refs.hh12MountDeg) {
+    uint16_t m = _rtCache.hh12MountDeg;
+    if (m != 0 && m != 90 && m != 180 && m != 270) m = 0;
+    *_refs.hh12MountDeg = m;
+  }
+  if (_refs.hh12CalDeg01) {
+    int32_t c = _rtCache.hh12CalDeg01;
+    if (c < -18000) c = -18000;
+    if (c > 18000) c = 18000;
+    *_refs.hh12CalDeg01 = c;
+  }
 }
 
 bool RotorStore::writeDefaultsFromRefs() {
@@ -428,6 +496,7 @@ bool RotorStore::migrateFromPreferences(Preferences& prefs) {
     if (ect == 1) *r.encType = ENCTYPE_MOTOR_AXIS;
     else if (ect == 3) *r.encType = ENCTYPE_ABSOLUTE_SSI;
     else if (ect == 4) *r.encType = ENCTYPE_INCLINOMETER;
+    else if (ect == 5) *r.encType = ENCTYPE_HH12;
     else *r.encType = ENCTYPE_RING_OUTPUT;
   }
   if (r.axisMinDeg01) *r.axisMinDeg01 = prefs.getInt("amin", *r.axisMinDeg01);

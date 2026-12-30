@@ -43,6 +43,8 @@ static constexpr uint8_t FRAM_CFG_F_ENC_INVERT      = 0x04; // Encoder-Richtung 
 static constexpr uint8_t FRAM_CFG_F_MOT_INVERT      = 0x08; // Motor-PWM-Polaritaet invertieren
 static constexpr uint8_t FRAM_CFG_F_END_SWAP        = 0x10; // Endschalter L/R logisch tauschen
 static constexpr uint8_t FRAM_CFG_F_END_INV         = 0x20; // Endschalter aktiv HIGH (sonst Default aktiv LOW)
+static constexpr uint8_t FRAM_CFG_F_HW_KNOWN        = 0x40; // HW-Variante explizit gespeichert
+static constexpr uint8_t FRAM_CFG_F_HW_DRV          = 0x80; // 1=DRV8701, 0=BTN8982 (nur mit HW_KNOWN)
 
 #pragma pack(push, 1)
 struct RotorStoreHeader {
@@ -58,7 +60,7 @@ struct RotorPersistConfig {
   uint8_t  slaveId;
   uint8_t  rotorType;
   uint8_t  antSelect;
-  uint8_t  encTypeU8;          // 1/2/3/4
+  uint8_t  encTypeU8;          // 1/2/3/4/5
 
   int32_t  axisMinDeg01;
   int32_t  axisMaxDeg01;
@@ -124,7 +126,7 @@ struct RotorPersistConfig {
   uint8_t  antDp1;
   uint8_t  antDp2;
   uint8_t  antDp3;
-  uint8_t  flags;              // bit0 amaxExplicit, bit1 endstopCount, bit2 encInv, bit3 motInv, bit4 endSwap, bit5 endInv
+  uint8_t  flags;              // bit0 amaxExplicit .. bit5 endInv, bit6 hwKnown, bit7 hwDrv
   uint8_t  endstopCount;       // 0=keine, 1=ein Kontakt, 2=zwei Kontakte
   uint8_t  pad[1];
 
@@ -150,9 +152,14 @@ struct RotorPersistRuntime {
   uint8_t  ssiTurn;
   uint8_t  reserved[3];
   int32_t  ssiLastDeg01;
-  // CRC deckt nur die ersten 8 Byte ab — Mastheight darf hier wachsen ohne Layout-Bruch.
+  // CRC deckt nur die ersten 8 Byte ab — Mastheight/HH12 dürfen hier wachsen ohne Layout-Bruch.
   float    mastHeightM;    // Masthoehe in m, 0..9999
-  uint8_t  pad[244];       // Rest der Runtime-Page bis POS
+  uint16_t hh12ZeroRaw;    // Soft-Zero Typ 5 (0..4095)
+  uint8_t  hh12ZeroValid;  // 1 = hh12ZeroRaw gesetzt
+  uint8_t  hh12Lim180;     // Soft-Limit 0..180 (SETINCLIM180)
+  uint16_t hh12MountDeg;   // Montage 0/90/180/270 (SETINCMOUNT)
+  int32_t  hh12CalDeg01;   // Feinoffset Deg01 (SETINCCAL)
+  uint8_t  pad[234];       // Rest der Runtime-Page bis POS
 };
 static_assert(sizeof(RotorPersistRuntime) == (FRAM_OFF_POS - FRAM_OFF_RUNTIME), "runtime size");
 
@@ -239,6 +246,11 @@ struct RotorStoreRefs {
   float*    angle3Deg = nullptr;
   float*    pwmMaxAbsNv = nullptr;
   float*    mastHeightM = nullptr; // Masthoehe m, 0..9999 (FRAM Runtime)
+  uint16_t* hh12ZeroRaw = nullptr; // Soft-Zero Typ 5
+  bool*     hh12ZeroValid = nullptr;
+  uint16_t* hh12MountDeg = nullptr; // 0/90/180/270
+  int32_t*  hh12CalDeg01 = nullptr;
+  bool*     hh12Lim180 = nullptr;
 
   bool*     homeReturnToZero = nullptr;
   bool*     stallMonitorEnabled = nullptr;
@@ -249,10 +261,12 @@ struct RotorStoreRefs {
   bool*     antDp1 = nullptr;
   bool*     antDp2 = nullptr;
   bool*     antDp3 = nullptr;
-  bool*     encInvert = nullptr;   // Encoder-Richtung (Typ 1/2/3)
+  bool*     encInvert = nullptr;   // Encoder-Richtung (Typ 1/2/3/5)
   bool*     motInvert = nullptr;   // Motor-PWM-Polaritaet
   bool*     endSwap = nullptr;     // Endschalter L/R tauschen
   bool*     endInv  = nullptr;     // Endschalter aktiv HIGH (1) / aktiv LOW (0, Default)
+  // Gespeicherte HW-Variante: 0=unbekannt, 1=BTN8982, 2=DRV8701
+  uint8_t*  hwVariantStored = nullptr;
   uint8_t*  endstopCount = nullptr; // 0/1/2
 
   String*   antName1 = nullptr;

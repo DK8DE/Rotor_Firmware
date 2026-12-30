@@ -37,6 +37,54 @@ static const BaseType_t INCLINO_TASK_PRIORITY = 1;
 static const uint32_t INCLINO_TASK_STACK_WORDS = 4096;
 static const BaseType_t INCLINO_TASK_CORE = 0;
 
+HwVariant HalBoard::detectHwVariant() {
+  // Voraussetzung: Motor-Enable/nSLEEP (GPIO21) noch LOW (HW-Pulldown).
+  // BTN8982: IS2 ohne Antrieb ~0 V. DRV8701E: SNSOUT Open-Drain mit Pull-up ~3,3 V.
+  pinMode(PIN_IS2_ADC, INPUT);
+  analogSetPinAttenuation(PIN_IS2_ADC, ADC_11db);
+
+  // Dummy-Reads (ADC warm)
+  for (uint8_t i = 0; i < 8; i++) {
+    (void)analogReadMilliVolts(PIN_IS2_ADC);
+    delay(2);
+  }
+
+  uint32_t sum = 0;
+  const uint8_t n = 16;
+  for (uint8_t i = 0; i < n; i++) {
+    uint32_t mv = (uint32_t)analogReadMilliVolts(PIN_IS2_ADC);
+    if (mv == 0) {
+      uint16_t raw = analogRead(PIN_IS2_ADC);
+      if (raw > 0) mv = (uint32_t)raw * 3300UL / 4095UL;
+    }
+    if (mv > 3300) mv = 3300;
+    sum += mv;
+    delay(2);
+  }
+  const uint32_t avg = sum / n;
+
+  if (avg > 2000u) {
+    _hwVariant = HW_DRV8701;
+    pinMode(PIN_DRV_NFAULT, INPUT_PULLUP);
+    pinMode(PIN_DRV_SNSOUT, INPUT_PULLUP);
+  } else {
+    _hwVariant = HW_BTN8982;
+    pinMode(PIN_IS2_ADC, INPUT);
+    analogSetPinAttenuation(PIN_IS2_ADC, ADC_11db);
+  }
+  return _hwVariant;
+}
+
+bool HalBoard::readDrvFault() const {
+  if (_hwVariant != HW_DRV8701) return false;
+  return digitalRead(PIN_DRV_NFAULT) == LOW;
+}
+
+bool HalBoard::readDrvCurrentLimit() const {
+  if (_hwVariant != HW_DRV8701) return false;
+  return digitalRead(PIN_DRV_SNSOUT) == LOW;
+}
+
 void HalBoard::begin() {
   // I2C-Bus vorbereiten (Bausteine folgen spaeter)
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);

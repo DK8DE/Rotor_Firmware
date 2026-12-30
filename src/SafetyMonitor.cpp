@@ -28,6 +28,7 @@ const char* SafetyMonitor::warnToText(uint8_t code) const {
     case SW_DRAG_DECREASE: return "DRAG_DECREASE";
     case SW_TEMP_AMBIENT_HIGH: return "TEMP_AMBIENT_HIGH";
     case SW_TEMP_MOTOR_HIGH: return "TEMP_MOTOR_HIGH";
+    case SW_DRV_ILIMIT: return "DRV_ILIMIT";
     default: return "UNKNOWN_WARN";
   }
 }
@@ -45,6 +46,7 @@ const char* SafetyMonitor::errToText(uint8_t code) const {
     case SE_STALL: return "STALL_NO_ENCODER_MOVE";
     case SE_HOME_FAIL: return "HOMING_FAIL";
     case SE_POS_TIMEOUT: return "POS_TIMEOUT";
+    case SE_DRV_FAULT: return "DRV_NFAULT";
     default: return "UNKNOWN_ERROR";
   }
 }
@@ -433,7 +435,8 @@ void SafetyMonitor::updateIsSampling(uint32_t nowMs) {
 
   // ADC-Rohwerte (mV) direkt von der Hardware
   uint32_t raw1 = _board->readIs1mV();
-  uint32_t raw2 = _board->readIs2mV();
+  // Beim DRV ist IS2 = SNSOUT (digital) — nicht als Stromkanal lesen.
+  uint32_t raw2 = (_cfg.hwVariant == HW_DRV8701) ? 0u : _board->readIs2mV();
 
   // Fuer Debug/Diagnose: Rohwerte VOR Offset-Abzug merken
   _isSnap.adc1 = raw1;
@@ -442,6 +445,12 @@ void SafetyMonitor::updateIsSampling(uint32_t nowMs) {
   // Offsets abziehen (clamp >=0), damit Grundoffset der IS-Eingaenge nicht stoert.
   uint32_t v1 = (raw1 > _cfg.isOffset1Mv) ? (raw1 - _cfg.isOffset1Mv) : 0;
   uint32_t v2 = (raw2 > _cfg.isOffset2Mv) ? (raw2 - _cfg.isOffset2Mv) : 0;
+
+  // DRV8701 SO: I_mA = (U_mV - U_off) * 5  (Gain 20, Shunt 0,01 Ohm)
+  if (_cfg.hwVariant == HW_DRV8701) {
+    v1 = v1 * 5u;
+    v2 = 0;
+  }
 
   _isSnap.raw1 = v1;
   _isSnap.raw2 = v2;
@@ -478,7 +487,10 @@ void SafetyMonitor::updateIsProtection(uint32_t nowMs) {
   if (!_cfg.currentMonitorEnabled) return;
   if (_faultActive) return;
 
-  uint32_t maxAvg = (_isSnap.avg1 > _isSnap.avg2) ? _isSnap.avg1 : _isSnap.avg2;
+  // DRV: nur Kanal 1 (mA). BTN: max(avg1, avg2) in mV.
+  uint32_t maxAvg = (_cfg.hwVariant == HW_DRV8701)
+                        ? _isSnap.avg1
+                        : ((_isSnap.avg1 > _isSnap.avg2) ? _isSnap.avg1 : _isSnap.avg2);
 
   if (maxAvg >= _cfg.isSoftWarnMv) {
     addWarn(SW_IS_SOFT);
@@ -505,6 +517,28 @@ void SafetyMonitor::updateIsProtection(uint32_t nowMs) {
   } else {
     _isSnap.hardOver = false;
     _hardOverSinceMs = 0;
+  }
+}
+
+void SafetyMonitor::updateDrvSignals(uint32_t nowMs, bool moveWanted) {
+  if (_cfg.hwVariant != HW_DRV8701 || !_board) return;
+
+  // nFAULT LOW = Fehler (Open Drain), ~20 ms entprellen
+  const bool faultRaw = _board->readDrvFault();
+  if (faultRaw != _drvFaultRaw) {
+    _drvFaultRaw = faultRaw;
+    _drvFaultChangeMs = nowMs;
+  }
+  if ((nowMs - _drvFaultChangeMs) >= 20u) {
+    _drvFaultStable = _drvFaultRaw;
+  }
+  if (_drvFaultStable && !_faultActive) {
+    latchError(SE_DRV_FAULT);
+  }
+
+  // SNSOUT LOW = Strombegrenzung aktiv — nur Warnung, nur bei Ansteuerung
+  if (moveWanted && _board->readDrvCurrentLimit()) {
+    addWarn(SW_DRV_ILIMIT);
   }
 }
 
@@ -722,6 +756,7 @@ float SafetyMonitor::update(uint32_t nowMs,
 
   updateIsSampling(nowMs);
   updateIsProtection(nowMs);
+  updateDrvSignals(nowMs, moveWanted);
 
   // Deadman Timeout (nur wenn explizit aktiv UND Bewegung angefordert)
   if ((_cfg.cmdTimeoutMs > 0) && rsMotionActive && moveWanted) {
